@@ -1304,6 +1304,88 @@ files the worktree's own; a commit on the branch is noticed, and a rescan follow
       (should (diff-review-test--same-file-p diff-review--root repo))
       (should (diff-review--viewed-p (diff-review--file 0))))))
 
+(defun diff-review-test--dwim (dir &optional picked pick)
+  "Call `diff-review' in DIR, with PICK; the picker answers PICKED, or fails.
+The review shows in the selected window.
+Return the candidates the picker was offered, or nil when it was not asked."
+  (let ((default-directory dir) offered)
+    (save-current-buffer      ; the test's buffer stays, and its default-directory
+     (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt collection &rest _)
+                 (setq offered collection)
+                 (or picked (error "Prompted")))))
+       (diff-review pick)))
+    (sort offered #'string<)))
+
+(ert-deftest diff-review-test-dwim-in-a-worktree ()
+  "From a feature worktree, its root or a folder in it, the branch's review
+opens with no prompt, the file it already has kept as it is."
+  (diff-review-test--with-repo
+    (let ((wt (diff-review-test--worktree repo "wt" "-b" "feature"))
+          (file (expand-file-name ".git/review/feature.json" repo)))
+      (diff-review-test--commit-in wt "src/b.txt" "w\n" "feature one")
+      (diff-review-test--write
+       file (concat "{\"format\": \"diff-review/1\", \"root\": \"" repo "\","
+                    " \"base\": \"main\", \"head\": \"feature\", \"viewed\": {},"
+                    " \"comments\": [{\"id\": \"c1\", \"author\": \"t\", \"body\": \"Why?\"}],"
+                    " \"verdict\": {\"state\": \"changes\", \"head\": \"x\"}}\n"))
+      (dolist (dir (list wt (expand-file-name "src/" wt)))
+        (delete-other-windows)
+        (should-not (diff-review-test--dwim dir))
+        (with-current-buffer (window-buffer)
+          (should (derived-mode-p 'diff-review-mode))
+          (should (diff-review-test--same-file-p buffer-file-name file))
+          (should (equal diff-review--head "feature"))
+          (should (equal (gethash "state" (gethash "verdict" diff-review--data)) "changes"))
+          (should (equal (gethash "body" (aref (gethash "comments" diff-review--data) 0))
+                         "Why?"))
+          (kill-buffer))))))
+
+(ert-deftest diff-review-test-dwim-on-the-base ()
+  "On the base, or detached: the one other worktree's branch, a prompt among
+several, an error with none; a prefix always prompts; outside git, an error."
+  (diff-review-test--with-repo
+    (let ((file (lambda (branch) (expand-file-name (concat ".git/review/" branch ".json") repo)))
+          (wt (diff-review-test--worktree repo "wt" "-b" "feature")))
+      (delete-other-windows)
+      ;; No other worktree but the base's own: nothing to review, and no main.json.
+      (let ((default-directory wt)) (diff-review-test--git "checkout" "-q" "--detach"))
+      (should-error (diff-review-test--dwim repo) :type 'user-error)
+      (should-not (file-exists-p (funcall file "main")))
+      ;; One: it opens.
+      (let ((default-directory wt)) (diff-review-test--git "checkout" "-q" "feature"))
+      (should-not (diff-review-test--dwim repo))
+      (should (diff-review-test--same-file-p (buffer-file-name (window-buffer)) (funcall file "feature")))
+      (kill-buffer (window-buffer))
+      ;; A prefix: the picker, even with one.
+      (should (equal (diff-review-test--dwim repo "feature" t) '("feature")))
+      (should (diff-review-test--same-file-p (buffer-file-name (window-buffer)) (funcall file "feature")))
+      (kill-buffer (window-buffer))
+      ;; A worktree on an unborn branch is not one to review.
+      (let ((orphan (diff-review-test--worktree repo "orphan" "--detach")))
+        (let ((default-directory orphan))
+          (diff-review-test--git "checkout" "-q" "--orphan" "empty"))
+        (should-not (diff-review-test--dwim repo))
+        (kill-buffer (window-buffer))
+        (diff-review-test--git "worktree" "remove" "--force" orphan))
+      ;; Two: the picker, offering both.
+      (diff-review-test--worktree repo "wt2" "-b" "other")
+      (should (equal (diff-review-test--dwim repo "other") '("feature" "other")))
+      (should (diff-review-test--same-file-p (buffer-file-name (window-buffer)) (funcall file "other")))
+      (kill-buffer (window-buffer))
+      ;; Detached, in a worktree: as on the base, the base's branch not counted,
+      ;; though `diff-review-branch' offers it.
+      (let ((detached (diff-review-test--worktree repo "detached" "--detach")))
+        (should (equal (diff-review-test--dwim detached "feature") '("feature" "main" "other")))
+        (kill-buffer (window-buffer))
+        (let ((default-directory wt)) (diff-review-test--git "checkout" "-q" "--detach"))
+        (should-not (diff-review-test--dwim detached))
+        (should (diff-review-test--same-file-p (buffer-file-name (window-buffer)) (funcall file "other")))
+        (kill-buffer (window-buffer)))
+      (let ((outside (file-name-as-directory (make-temp-file "diff-review-nogit" t))))
+        (unwind-protect (should-error (diff-review-test--dwim outside) :type 'user-error)
+          (delete-directory outside t))))))
+
 (ert-deftest diff-review-test-changed-throwaway-is-kept ()
   "A throwaway worktree with changes in it is not removed on quit."
   (diff-review-test--with-repo

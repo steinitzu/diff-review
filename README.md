@@ -31,6 +31,12 @@ never commits it. The review follows the branch: after a commit, `g` rescans,
 viewed marks clear for the files that changed, and threads follow their lines
 or read outdated.
 
+`M-x diff-review` opens the branch's review with no prompt from anywhere in
+its worktree, a terminal there included. On the base, or at a detached HEAD,
+it opens the branch of the one other worktree, or asks as
+`diff-review-branch` does when there are several. `C-u M-x diff-review`
+always asks.
+
 `M-x diff-review-find-file` visits a review file anywhere, creating it when it
 does not exist. Such a review is of the worktree's uncommitted changes against
 the base. From Lisp, `(diff-review-find-file FILE ROOT BASE HEAD)` reviews

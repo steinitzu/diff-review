@@ -2444,5 +2444,37 @@ checked out."
     (diff-review-find-file (diff-review--branch-file root branch)
                            (or (diff-review--main-worktree root) root) nil branch)))
 
+(defun diff-review--other-branches (root base)
+  "The branches the worktrees other than ROOT have checked out, BASE left out.
+Only branches that exist: a worktree's unborn branch has nothing to review."
+  (let ((here (file-truename root)))
+    (seq-filter (lambda (branch)
+                  (and (not (equal branch base))
+                       (let ((default-directory root))
+                         (diff-review--git-maybe "rev-parse" "--verify" "--quiet"
+                                                 (concat "refs/heads/" branch)))))
+                (delq nil (mapcar (lambda (w)
+                                    (and (not (equal (file-truename (plist-get w :path)) here))
+                                         (plist-get w :branch)))
+                                  (diff-review--worktrees root))))))
+
+;;;###autoload
+(defun diff-review (&optional pick)
+  "Review the branch this worktree has checked out, with `diff-review-branch'.
+On the base, or at a detached HEAD, review the branch of the one other
+worktree instead, or pick among them when there are several.  With PICK,
+interactively a prefix argument, always pick."
+  (interactive "P")
+  (let* ((root (diff-review--root-here))
+         (base (diff-review--default-base root))
+         (branch (let ((default-directory root))
+                   (diff-review--git-maybe "symbolic-ref" "--short" "--quiet" "HEAD"))))
+    (cond (pick (call-interactively #'diff-review-branch))
+          ((and branch (not (equal branch base))) (diff-review-branch branch))
+          (t (pcase (diff-review--other-branches root base)
+               ('nil (user-error "No branch to review: no other worktree has one checked out"))
+               (`(,only) (diff-review-branch only))
+               (_ (call-interactively #'diff-review-branch)))))))
+
 (provide 'diff-review)
 ;;; diff-review.el ends here
