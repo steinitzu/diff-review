@@ -261,17 +261,26 @@ Without a background of its own, it takes `diff-review-comment's.")
     (and (zerop (apply #'process-file "git" nil '(t nil) nil args))
          (string-trim (buffer-string)))))
 
+(defun diff-review--git-path (path directory)
+  "Resolve Git's PATH on the same host as DIRECTORY."
+  (let ((prefix (file-remote-p directory)))
+    (expand-file-name
+     (if (and prefix (file-name-absolute-p path) (not (file-remote-p path)))
+         (concat prefix path)
+       path)
+     directory)))
+
 (defun diff-review--toplevel (directory)
   "The root of the repository holding DIRECTORY, or nil."
   (let ((default-directory directory))
     (when-let* ((top (diff-review--git-maybe "rev-parse" "--show-toplevel")))
-      (file-name-as-directory top))))
+      (file-name-as-directory (diff-review--git-path top directory)))))
 
 (defun diff-review--common-dir (root)
   "The git directory the worktrees of the repository at ROOT share."
   (file-name-as-directory
    (file-truename
-    (expand-file-name (diff-review--git-at root "rev-parse" "--git-common-dir") root))))
+    (diff-review--git-path (diff-review--git-at root "rev-parse" "--git-common-dir") root))))
 
 (defun diff-review--worktrees (root)
   "The worktrees of the repository at ROOT, the main one first.
@@ -283,7 +292,9 @@ is nil at a detached HEAD, and a bare one has no :head."
                 (pcase (and (string-match "\\`\\([A-Za-z]+\\)\\(?: \\(.*\\)\\)?\\'" line)
                             (list (match-string 1 line) (match-string 2 line)))
                   (`("worktree" ,path)
-                   (setq plist (plist-put plist :path (file-name-as-directory path))))
+                   (setq plist (plist-put plist :path
+                                          (file-name-as-directory
+                                           (diff-review--git-path path root)))))
                   (`("HEAD" ,sha) (setq plist (plist-put plist :head sha)))
                   (`("branch" ,ref)
                    (setq plist (plist-put plist :branch (string-remove-prefix "refs/heads/" ref))))
