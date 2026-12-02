@@ -870,6 +870,21 @@ the hunks keep their overlays, removed lines and moves."
         (should (string-match-p "\"nope\".*\"base\".*diff-review-default-base"
                                 (cadr err)))))))
 
+(ert-deftest diff-review-test-hunks-ignore-external-diff-and-color ()
+  "External diff drivers and forced color do not break hunk parsing."
+  (diff-review-test--with-repo
+    (diff-review-test--git "config" "diff.external" "false")
+    (diff-review-test--git "config" "color.diff" "always")
+    (let ((review (diff-review-test--open repo)))
+      (diff-review-next-file)
+      (with-current-buffer (window-buffer)
+        (should (equal diff-review--hunks '((:line 1 :count 1 :removed ("y"))))))
+      (with-current-buffer review
+        (should (equal (diff-review--hunks-between
+                        (diff-review--git "rev-parse" "HEAD~1:a.txt")
+                        (diff-review--git "rev-parse" "HEAD:a.txt"))
+                       '((2 1 1) (3 0 1))))))))
+
 ;; Evil's keys are set when it loads, once per Emacs, so each case runs in
 ;; a child Emacs with this one's load path.
 (defun diff-review-test--evil (form)

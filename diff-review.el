@@ -659,7 +659,9 @@ The review buffer must be current."
 (defun diff-review--hunks-between (old new)
   "The hunks from blob OLD to blob NEW, (OLD-START OLD-COUNT NEW-COUNT) each.
 The symbol `error' for a blob git has not.  The review buffer must be current."
-  (let ((text (condition-case nil (diff-review--git "diff" "-U0" old new) (error nil))))
+  (let ((text (condition-case nil
+                  (diff-review--git "diff" "--no-ext-diff" "--no-color" "-U0" old new)
+                (error nil))))
     (if (null text)
         'error
       (with-temp-buffer
@@ -1616,7 +1618,7 @@ Returns its buffer.  The review buffer must be current."
         (range (diff-review--range))
         hunks)
     (with-temp-buffer
-      (apply #'process-file "git" nil t nil "diff" "-U0" "-M"
+      (apply #'process-file "git" nil t nil "diff" "--no-ext-diff" "--no-color" "-U0" "-M"
              (append range (list "--" old (plist-get file :path))))
       (goto-char (point-min))
       (while (re-search-forward diff-hunk-header-re-unified nil t)
