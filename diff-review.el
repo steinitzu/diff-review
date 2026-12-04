@@ -39,8 +39,8 @@
 ;; when the file is visited.  Whoever creates the file decides where it
 ;; goes, see `diff-review-find-file'; `diff-review-branch' puts the review
 ;; of a branch under the repository's common git directory, where every
-;; worktree finds it, and names the branch as the head, so one review
-;; follows the branch through its commits.
+;; worktree finds it, or in `diff-review-directory', and names the branch
+;; as the head, so one review follows the branch through its commits.
 ;;
 ;;   {"format": "diff-review/1",
 ;;    "root": "/path/to/worktree/",   optional: the file's repository; on its host
@@ -162,6 +162,17 @@ Without the tint they keep the fringe bar, which a terminal has not."
 (defcustom diff-review-author nil
   "The name your comments carry, or nil for git's `user.name', else your login."
   :type '(choice (const :tag "Git's user.name" nil) string))
+
+(defcustom diff-review-directory nil
+  "Where the review files of branches and commit ranges go.
+Nil keeps them under the repository's common git directory, in review/.
+Otherwise a directory, a relative one taken from the folder holding the
+repository's main worktree, or a function of the repository's root that
+returns one, or nil for that repository's review/.  The files then go in
+a folder named as the main worktree, the same from every worktree of it."
+  :type '(choice (const :tag "review/ under the common git directory" nil)
+                 (directory :tag "Directory, relative to the main worktree's parent")
+                 (function :tag "Function of the root")))
 
 (defface diff-review-added '((t :extend t))
   "Face for added lines, over the syntax faces.
@@ -559,6 +570,25 @@ The file may be an agent's: one that is not is set aside."
          (or (null replies)
              (and (vectorp replies) (seq-every-p #'diff-review--message-p replies))))))
 
+(defun diff-review--directory (root &optional main)
+  "The `diff-review-directory' of the repository at ROOT, or nil for review/.
+MAIN is its main worktree, found when not given.  For a repository on
+another host, a directory with no host is on the repository's: a review
+there names a root its reader can reach."
+  (when-let* ((dir (if (functionp diff-review-directory)
+                       (funcall diff-review-directory root)
+                     diff-review-directory)))
+    (let* ((main (or main (diff-review--main-worktree root) root))
+           (host (file-remote-p main)))
+      (when (and host (file-name-absolute-p dir) (not (file-remote-p dir)))
+        (setq dir (concat host dir)))
+      (setq dir (file-name-as-directory
+                 (expand-file-name dir (file-name-directory (directory-file-name main)))))
+      ;; Its files' roots are read on the file's host.
+      (unless (equal (file-remote-p dir) host)
+        (user-error "The review directory is not on the repository's host"))
+      dir)))
+
 (defun diff-review--read ()
   "Parse the review file in the current buffer into the buffer's state.
 On an error there is none, so nothing stale is written over the file."
@@ -576,12 +606,16 @@ On an error there is none, so nothing stale is written over the file."
       (user-error "Not a review file: comments is not an array"))
     ;; A root that is gone, a removed worktree's, gives way to the main one.
     (setq diff-review--root
-          (cond ((diff-review--file-root (gethash "root" data)))
-                ((and buffer-file-name
-                      (diff-review--toplevel (file-name-directory buffer-file-name))))
-                ((and buffer-file-name
-                      (diff-review--main-worktree (file-name-directory buffer-file-name))))
-                (t (user-error "The review names no root that exists and is not in a repository"))))
+          (or (diff-review--file-root (gethash "root" data))
+              (when-let* ((file buffer-file-name)
+                          (dir (file-name-directory file))
+                          (top (or (diff-review--toplevel dir) (diff-review--main-worktree dir))))
+                ;; There, the repository holding the file is the notes', not the review's.
+                (when-let* ((reviews (diff-review--directory top)))
+                  (when (file-in-directory-p file reviews)
+                    (user-error "The review names no root that exists")))
+                top)
+              (user-error "The review names no root that exists and is not in a repository")))
     (puthash "root" diff-review--root data)
     (puthash "base" (or (gethash "base" data) (diff-review--default-base diff-review--root))
              data)
@@ -2559,21 +2593,79 @@ caller's choice."
   (or (diff-review--toplevel default-directory)
       (user-error "Not in a git repository")))
 
-(defun diff-review--branch-file (root branch)
-  "The review file of BRANCH in the repository at ROOT; a slash makes a folder."
-  (expand-file-name (concat branch ".json")
-                    (expand-file-name "review/" (diff-review--common-dir root))))
+(defun diff-review--review-file (root name &optional move)
+  "The review file NAME of the repository at ROOT, per `diff-review-directory'.
+With MOVE, offer to move one at the old place, under the common git
+directory, to the configured one."
+  (let* ((old (lambda ()
+                (expand-file-name name (expand-file-name "review/" (diff-review--common-dir root)))))
+         (main (and diff-review-directory (or (diff-review--main-worktree root) root)))
+         (dir (and main (diff-review--directory root main))))
+    (if (not dir)
+        (funcall old)
+      (let ((file (expand-file-name
+                   name (expand-file-name (file-name-nondirectory (directory-file-name main))
+                                          dir))))
+        (when (and move (not (file-exists-p file)))
+          (let ((old (funcall old)))
+            (when (and (file-exists-p old)
+                       (y-or-n-p (format "Move the review %s to %s? "
+                                         (abbreviate-file-name old)
+                                         (abbreviate-file-name file))))
+              (diff-review--move-review old file main))))
+        file))))
 
-(defun diff-review--range-file (root old new)
+(defun diff-review--move-review (old file root)
+  "Move the review file OLD to FILE, naming ROOT as its root if it names none.
+Out of the git directory, a file without a root would be refused."
+  (make-directory (file-name-directory file) t)
+  (let ((data (with-temp-buffer
+                (insert-file-contents old)
+                (ignore-errors (json-parse-buffer))))
+        (buffer (find-buffer-visiting old)))
+    (if (not (and (hash-table-p data) (not (gethash "root" data))))
+        (rename-file old file)
+      (puthash "root" root data)
+      ;; The new file whole before the old goes: never a rootless one there.
+      (with-temp-buffer
+        (insert (json-serialize data))
+        (json-pretty-print-buffer)
+        (insert "\n")
+        (write-region nil nil file nil 'silent))
+      (delete-file old))
+    (when buffer
+      (with-current-buffer buffer
+        (set-visited-file-name file t t)
+        (unless (or (buffer-modified-p) (verify-visited-file-modtime))
+          (revert-buffer t t))))))
+
+(defun diff-review--branch-file (root branch &optional move)
+  "The review file of BRANCH in the repository at ROOT; a slash makes a folder.
+MOVE as in `diff-review--review-file'.  BRANCH may be an agent's, through
+`diff-review-file-for': a name git refuses, such as one with a .. part,
+is refused before it can lead out of the reviews' folder."
+  (unless (diff-review--revision-p branch)
+    (user-error "Not a branch name"))
+  (diff-review--review-file root (concat branch ".json") move))
+
+(defun diff-review-file-for (root branch)
+  "The review file of BRANCH in the repository at ROOT, `diff-review-branch's.
+Under `diff-review-directory' when it is set, else review/ under the
+common git directory; the file need not exist."
+  (diff-review--branch-file (file-name-as-directory (expand-file-name root)) branch))
+
+(defun diff-review--range-file (root old new &optional move)
   "The review file of the commits OLD to NEW, OLD included, at ROOT.
 Named by their abbreviated hashes, beside the branches' files, so every
-worktree finds one range's review and no branch's file is taken for it."
-  (expand-file-name (apply #'format "%s..%s.json"
-                           (mapcar (lambda (rev)
-                                     (diff-review--git-at root "rev-parse" "--short"
-                                                          (concat rev "^{commit}")))
-                                   (list old new)))
-                    (expand-file-name "review/" (diff-review--common-dir root))))
+worktree finds one range's review and no branch's file is taken for it.
+MOVE as in `diff-review--review-file'."
+  (diff-review--review-file
+   root
+   (apply #'format "%s..%s.json"
+          (mapcar (lambda (rev)
+                    (diff-review--git-at root "rev-parse" "--short" (concat rev "^{commit}")))
+                  (list old new)))
+   move))
 
 (defun diff-review--read-branch ()
   "Read a branch to review: one another worktree has checked out, or any typed."
@@ -2594,14 +2686,15 @@ Interactively, pick among the branches the repository's other worktrees
 have checked out, or type any.  The review file is review/BRANCH.json
 under the common git directory, which every worktree shares and git never
 commits, so main's clone and the branch's worktree open the same one: the
-branch's pull request, kept through its commits.  The branch is the head,
+branch's pull request, kept through its commits.  `diff-review-directory'
+puts it elsewhere.  The branch is the head,
 so the review follows it, and its files are its commits', not a
 worktree's uncommitted edits, visited in a worktree that has the branch
 checked out."
   (interactive (list (diff-review--read-branch)))
   (let ((root (diff-review--root-here)))
     ;; The main worktree as the root: the file outlives the worktree it was made from.
-    (diff-review-find-file (diff-review--branch-file root branch)
+    (diff-review-find-file (diff-review--branch-file root branch t)
                            (or (diff-review--main-worktree root) root) nil branch)))
 
 (defun diff-review--other-branches (root base)

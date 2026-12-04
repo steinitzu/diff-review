@@ -141,9 +141,9 @@ opens the review, creating it.  For `magit-status-sections-hook':
   "Review the commits the region selects, the oldest included.
 Without a region, the commit at point alone.  The review is of a fixed
 range, never a branch's: its file is review/OLD..NEW.json under the
-common git directory, by the abbreviated hashes, so the same selection
-reopens with its marks from any worktree, and a branch's review stays
-`diff-review-branch''s."
+common git directory, or `diff-review-directory', by the abbreviated
+hashes, so the same selection reopens with its marks from any worktree,
+and a branch's review stays `diff-review-branch''s."
   (interactive)
   (let* ((root (diff-review--root-here))
          (default-directory root)
@@ -167,7 +167,7 @@ reopens with its marks from any worktree, and a branch's review stays
         (user-error "The commits selected are not one range of history")))
     (deactivate-mark)
     ;; The main worktree as the root: the file outlives the worktree it was made from.
-    (diff-review-find-file (diff-review--range-file root old new)
+    (diff-review-find-file (diff-review--range-file root old new t)
                            (or (diff-review--main-worktree root) root)
                            (concat old "^") new)))
 

@@ -1637,6 +1637,162 @@ files the worktree's own; a commit on the branch is noticed, and a rescan follow
       (should (equal diff-review--head "feat/x"))
       (should (equal diff-review--head-name "feat/x")))))
 
+;;;; The review directory
+
+(defun diff-review-test--notes (repo)
+  "A folder beside REPO, removed with it, relative to REPO's parent."
+  (concat (file-name-nondirectory (directory-file-name repo)) "-notes/reviews"))
+
+(ert-deftest diff-review-test-review-directory-paths ()
+  "Nil keeps the common git directory; a directory, relative to the main
+worktree's parent, or a function of the root holds <repo-name>/ files,
+the same from every worktree."
+  (diff-review-test--with-repo
+    (let* ((wt (diff-review-test--worktree repo "wt" "-b" "feat/x"))
+           (name (file-name-nondirectory (directory-file-name repo)))
+           (notes (expand-file-name (diff-review-test--notes repo)
+                                    (file-name-directory (directory-file-name repo))))
+           (abs (concat (directory-file-name repo) "-abs/"))
+           (old (diff-review--git-at repo "rev-parse" "--short" "HEAD^"))
+           (new (diff-review--git-at repo "rev-parse" "--short" "HEAD"))
+           seen)
+      (let ((diff-review-directory nil))
+        (should (diff-review-test--same-file-p (diff-review-file-for wt "feat/x")
+                                               (expand-file-name ".git/review/feat/x.json" repo))))
+      (pcase-dolist (`(,setting . ,dir)
+                     `((,abs . ,abs)
+                       (,(diff-review-test--notes repo) . ,notes)
+                       (,(lambda (root) (push root seen) abs) . ,abs)))
+        (let ((diff-review-directory setting))
+          (dolist (root (list repo wt))
+            (should (equal (diff-review-file-for root "feat/x")
+                           (expand-file-name (concat name "/feat/x.json") dir)))
+            (should (equal (diff-review--range-file root "HEAD^" "HEAD")
+                           (expand-file-name (format "%s/%s..%s.json" name old new) dir))))))
+      (should (member wt seen)))))
+
+(ert-deftest diff-review-test-review-directory-function-nil ()
+  "A function returning nil keeps that repository's reviews in review/:
+nothing offered to move, and a file there without a root is the repository's."
+  (diff-review-test--with-repo
+    (let* ((wt (diff-review-test--worktree repo "wt" "-b" "feature"))
+           (file (expand-file-name ".git/review/feature.json" repo))
+           (diff-review-directory #'ignore))
+      (diff-review-test--commit-in wt "a.txt" "x\n" "feature one")
+      (should (diff-review-test--same-file-p (diff-review-file-for wt "feature") file))
+      (should-not (diff-review--directory repo))
+      (make-directory (file-name-directory file) t)
+      (with-temp-file file
+        (insert (json-serialize `((format . ,diff-review-format) (base . "main")
+                                  (head . "feature")))))
+      (delete-other-windows)
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) (error "Asked"))))
+        (let ((default-directory wt)) (diff-review-branch "feature")))
+      (should (diff-review-test--same-file-p buffer-file-name file))
+      (should (diff-review-test--same-file-p diff-review--root repo))
+      (kill-buffer))))
+
+(ert-deftest diff-review-test-review-directory-root ()
+  "A branch's review in the directory records the main worktree as its root;
+a file there without a usable root is refused, never taken as the notes'."
+  (diff-review-test--with-repo
+    (let* ((wt (diff-review-test--worktree repo "wt" "-b" "feature"))
+           (diff-review-directory (diff-review-test--notes repo))
+           (file (diff-review-file-for repo "feature")))
+      (diff-review-test--commit-in wt "a.txt" "x\n" "feature one")
+      (delete-other-windows)
+      (let ((default-directory wt)) (diff-review-branch "feature"))
+      (should (equal buffer-file-name file))
+      (should (diff-review-test--same-file-p
+               (with-temp-buffer
+                 (insert-file-contents file)
+                 (gethash "root" (json-parse-buffer)))
+               repo))
+      (kill-buffer)
+      ;; The notes are a repository of their own, the one the file is in.
+      (let ((default-directory (expand-file-name "../" (diff-review--directory repo))))
+        (diff-review-test--git "init" "-q" "-b" "main"))
+      (dolist (root '(nil "/nonexistent/repo/"))
+        (with-temp-buffer
+          (setq buffer-file-name file)
+          (insert (json-serialize `((format . ,diff-review-format)
+                                    ,@(and root `((root . ,root)))
+                                    (base . "main") (head . "feature"))))
+          (should-error (diff-review--read) :type 'user-error)
+          (set-buffer-modified-p nil))))))
+
+(ert-deftest diff-review-test-review-directory-move ()
+  "A review left in the common git directory is offered to move; on no, a new one."
+  (diff-review-test--with-repo
+    (let* ((wt (diff-review-test--worktree repo "wt" "-b" "feature"))
+           (old (expand-file-name ".git/review/feature.json" repo))
+           (diff-review-directory (diff-review-test--notes repo))
+           (file (diff-review-file-for repo "feature")))
+      (diff-review-test--commit-in wt "a.txt" "x\n" "feature one")
+      (delete-other-windows)
+      (dolist (answer '(nil t))
+        (when (file-exists-p file) (delete-file file))
+        (let ((diff-review-directory nil) (default-directory repo)) (diff-review-branch "feature"))
+        (diff-review--set-viewed (diff-review--file 0) t)
+        (kill-buffer)
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) answer)))
+          (let ((default-directory repo)) (diff-review-branch "feature")))
+        (should (equal buffer-file-name file))
+        (should (eq (file-exists-p old) (not answer)))
+        (should (eq (and (diff-review--viewed-p (diff-review--file 0)) t) answer))
+        (kill-buffer)))))
+
+(ert-deftest diff-review-test-review-directory-branch-name ()
+  "A branch name git refuses never makes a path, so none leads out of the folder."
+  (diff-review-test--with-repo
+    (let ((diff-review-directory (diff-review-test--notes repo)))
+      (dolist (branch '("../../x" "a/../../b" "/etc/x" "-x" "a/./b" ""))
+        (should-error (diff-review-file-for repo branch) :type 'user-error)))))
+
+(ert-deftest diff-review-test-review-directory-remote ()
+  "For a repository on another host, a directory with no host is on its host."
+  (cl-letf (((symbol-function 'diff-review--main-worktree)
+             (lambda (_) "/ssh:example.test:/work/repo/")))
+    (dolist (setting '("/notes/reviews" "notes/reviews"))
+      (let ((diff-review-directory setting))
+        (should (equal (diff-review--directory "/ssh:example.test:/work/wt/")
+                       (concat "/ssh:example.test:"
+                               (if (file-name-absolute-p setting) "" "/work/")
+                               setting "/")))))
+    ;; Its files' roots would be read on the wrong host.
+    (let ((diff-review-directory "/ssh:other.test:/notes/"))
+      (should-error (diff-review--directory "/ssh:example.test:/work/wt/") :type 'user-error)))
+  (let ((diff-review-directory "/ssh:example.test:/notes/"))
+    (should-error (diff-review--directory "/work/wt/" "/work/repo/") :type 'user-error)))
+
+(ert-deftest diff-review-test-review-directory-move-adds-root ()
+  "A review under the git directory that names no root gets one when moved.
+Its open buffer follows it, with no question whether to reread."
+  (diff-review-test--with-repo
+    (let* ((wt (diff-review-test--worktree repo "wt" "-b" "feature"))
+           (old (expand-file-name ".git/review/feature.json" repo))
+           (diff-review-directory (diff-review-test--notes repo))
+           (file (diff-review-file-for repo "feature")))
+      (diff-review-test--commit-in wt "a.txt" "x\n" "feature one")
+      (delete-other-windows)
+      (make-directory (file-name-directory old) t)
+      (with-temp-file old
+        (insert (json-serialize `((format . ,diff-review-format) (base . "main")
+                                  (head . "feature")))))
+      (let ((diff-review-directory nil) (default-directory wt)) (diff-review-branch "feature"))
+      (let ((buffer (current-buffer)))
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (prompt) (string-prefix-p "Move" prompt)))
+                  ((symbol-function 'yes-or-no-p) #'ignore))
+          (let ((default-directory wt)) (diff-review-branch "feature")))
+        (should (eq (current-buffer) buffer)))
+      (should (equal buffer-file-name file))
+      (should (verify-visited-file-modtime))
+      (should-not (file-exists-p old))
+      (should (diff-review-test--same-file-p
+               (with-temp-buffer (insert-file-contents file) (gethash "root" (json-parse-buffer)))
+               repo))
+      (kill-buffer))))
+
 (ert-deftest diff-review-test-branch-review-outlives-its-worktree ()
   "A review made from a worktree opens from main after the worktree is gone, marks kept."
   (diff-review-test--with-repo

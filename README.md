@@ -27,7 +27,8 @@ Needs Emacs 29.1 and `magit-section`. The `:vc` keyword is Emacs 30's; on
 checked out, or type any, and the review of its commits against the base
 opens. The file is `review/<branch>.json` under the `.git` every worktree
 shares, so main's clone and the branch's worktree open the same review and git
-never commits it. The review follows the branch: after a commit, `g` rescans,
+never commits it, unless `diff-review-directory` puts it elsewhere (see
+below). The review follows the branch: after a commit, `g` rescans,
 viewed marks clear for the files that changed, and threads follow their lines
 or read outdated.
 
@@ -41,6 +42,32 @@ always asks.
 does not exist. Such a review is of the worktree's uncommitted changes against
 the base. From Lisp, `(diff-review-find-file FILE ROOT BASE HEAD)` reviews
 HEAD against BASE at ROOT, for any commit range.
+
+### Where reviews live
+
+`diff-review-directory` decides where the reviews of branches and commit
+ranges go:
+
+- `nil`, the default: `review/` under the repository's common `.git`.
+- A directory, such as `"~/reviews"`, or a relative one, such as
+  `"personal-notes/reviews"`, taken from the folder holding the repository's
+  main worktree: for a repository at `~/src/app`, `~/src/personal-notes/reviews`.
+- A function called with the repository's root that returns a directory, or
+  nil for that repository's `review/` under its `.git`.
+
+When set, a branch's review is `<dir>/<repo>/<branch>.json`, a slash in the
+branch making a folder, and a range's `<dir>/<repo>/<OLD>..<NEW>.json`.
+`<repo>` is the name of the main worktree's folder, so every worktree of the
+repository opens the same file. Such a file always records its repository
+as an absolute `root`, and one without a usable `root` is refused rather
+than taken for the repository it sits in. A review already under `.git` is
+offered to move there the first time it is opened. For a repository on
+another host, a directory with no host is on that host, and one on a different
+host is refused. Throwaway worktrees
+stay under the `.git`.
+
+`(diff-review-file-for ROOT BRANCH)` returns the path from Lisp; an agent
+without Emacs builds the same path from the layout above.
 
 The base is `diff-review-default-base`: by default what `origin/HEAD` points
 at, else the first of `init.defaultBranch`, `main` and `master` that exists.
@@ -98,7 +125,8 @@ review, the viewed count, open threads and verdict, `RET` opening the review.
 
 `M-x diff-review-magit-commits` reviews the commits selected in any magit
 buffer, the oldest included, or the commit at point. Its file is
-`review/OLD..NEW.json` under the common git directory, named by their
+`review/OLD..NEW.json` under the common git directory, or in
+`diff-review-directory`, named by their
 abbreviated hashes, so the same selection reopens with its marks from any
 worktree; a branch's own review stays `diff-review-branch`'s.
 
@@ -227,10 +255,20 @@ to a comment.
 Emacs rereads the file before each of its own writes and whenever it changes
 on disk, so writing beside an open review loses nothing. To comment as an
 agent, append one object; the blob is `git hash-object -w <path>` for a
-worktree review, `git rev-parse <head>:<path>` for a branch or commit:
+worktree review, `git rev-parse <head>:<path>` for a branch or commit. The
+file of a branch, with `diff-review-directory` nil, or set to
+`personal-notes/reviews`:
 
 ```sh
-f=$(git rev-parse --git-common-dir)/review/feature.json
+f=$(git rev-parse --path-format=absolute --git-common-dir)/review/feature.json
+main=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
+f=$(dirname "$main")/personal-notes/reviews/$(basename "$main")/feature.json
+```
+
+A new file needs at least `format`, `root`, the main worktree's absolute
+path, and `head`, the branch. Then:
+
+```sh
 jq --arg blob "$(git rev-parse feature:src/a.ts)" --arg at "$(date -Iseconds)" \
   '.comments += [{id: "a1b2c3", path: "src/a.ts", lines: [12, 15], blob: $blob,
                   author: "claude", at: $at, body: "Retries forever.", replies: []}]' \

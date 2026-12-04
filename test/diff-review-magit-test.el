@@ -113,6 +113,18 @@ RET opens one.  A detached worktree and one whose branch is gone have no row."
             (should (file-exists-p (diff-review--branch-file repo "feat/x"))))
         (when (buffer-live-p status) (kill-buffer status))))))
 
+(ert-deftest diff-review-magit-test-row-in-review-directory ()
+  "A branch's row finds its review in `diff-review-directory'."
+  (diff-review-test--with-repo
+    (let ((feature (diff-review-test--worktree repo "feature" "-b" "feature"))
+          (diff-review-directory (diff-review-test--notes repo)))
+      (diff-review-test--commit-in feature "a.txt" "a\nB\nc\nd\nE\n" "feature one")
+      (delete-other-windows)
+      (diff-review-branch "feature")
+      (diff-review--set-viewed (diff-review--file 0) t)
+      (kill-buffer)
+      (should (equal (diff-review-magit--row repo "feature") "1 commit  1/1 viewed")))))
+
 (defun diff-review-magit-test--paths ()
   "The paths of this review's files."
   (mapcar (lambda (f) (plist-get f :path)) diff-review--files))
