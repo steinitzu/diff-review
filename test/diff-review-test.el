@@ -1221,6 +1221,117 @@ One that git wrote still follows its lines."
                            "keep\n")))
         (delete-file victim)))))
 
+(defun diff-review-test--in-objects-p (repo file)
+  "Whether REPO's git has FILE's contents as an object."
+  (let ((default-directory repo))
+    (zerop (call-process "git" nil nil nil "cat-file" "-e"
+                         (string-trim (shell-command-to-string
+                                       (format "git hash-object %s"
+                                               (shell-quote-argument file))))))))
+
+(ert-deftest diff-review-test-comment-path-stays-in-tree ()
+  "A comment's path out of the tree is not hashed, listed or opened.
+It is kept in the file; a nested path in the tree still joins the review."
+  (dolist (path '("a.txt" "src/b.txt" "a b/c-d.txt" "x..y" ".gitignore" "a/.github/x"))
+    (should (diff-review--path-p path)))
+  (dolist (path '("" "/etc/passwd" "~/x" "~" "../x" "src/../../x" "./a.txt" "src//b.txt"
+                  "src/" "src/." "/ssh:host:/x" "a\nb" "a\0b" ".git/config" "src/.GIT/x" 7))
+    (should-not (diff-review--path-p path)))
+  (diff-review-test--with-repo
+    (let* ((outside (make-temp-file "diff-review-outside" t))
+           (secret (expand-file-name "secret" outside))
+           (rel (file-relative-name secret repo)))
+      (unwind-protect
+          (progn
+            (diff-review-test--write secret "SECRET-KEY-123\n")
+            (diff-review-test--write "src/c.txt" "c\n")
+            (diff-review-test--git "add" "src/c.txt")
+            (diff-review-test--git "commit" "-q" "-m" "three")
+            (diff-review-test--write
+             "review.json"
+             (concat "{\"format\": \"diff-review/1\", \"base\": \"main\", \"comments\": ["
+                     (format "{\"id\": \"x1\", \"path\": %S, \"lines\": [1, 1], \"author\": \"agent\", \"body\": \"rel\"}, " rel)
+                     (format "{\"id\": \"x2\", \"path\": %S, \"lines\": [1, 1], \"author\": \"agent\", \"body\": \"abs\"}, " secret)
+                     "{\"id\": \"x3\", \"path\": \"src/c.txt\", \"lines\": [1, 1], \"author\": \"agent\", \"body\": \"in\"}"
+                     "]}"))
+            (diff-review-test--at-a repo)
+            (with-current-buffer (diff-review--review-buffer)
+              (let ((paths (mapcar (lambda (f) (plist-get f :path)) diff-review--files)))
+                (should (member "src/c.txt" paths))
+                (should-not (seq-find (lambda (p) (string-search "secret" p)) paths)))
+              (should (equal (mapcar (lambda (c) (gethash "id" c)) diff-review--comments)
+                             '("x3")))
+              ;; A thread there, drawn with its blob written, as an outside one would be.
+              (with-current-buffer
+                  (diff-review--open (diff-review--file-index "src/c.txt"))
+                (should (equal (mapcar #'car (diff-review-test--threads)) '("in"))))
+              (diff-review--add-comment nil nil nil "new")
+              (let ((written (with-temp-buffer
+                               (insert-file-contents (expand-file-name "review.json" repo))
+                               (json-parse-buffer))))
+                (should (equal (sort (mapcar (lambda (c) (gethash "id" c))
+                                             (gethash "comments" written))
+                                     #'string<)
+                               (sort (append '("x1" "x2" "x3")
+                                             (list (gethash "id" (aref diff-review--comments 1))))
+                                     #'string<)))))
+            (should-not (find-buffer-visiting secret))
+            (should-not (diff-review-test--in-objects-p repo secret)))
+        (delete-directory outside t)))))
+
+(ert-deftest diff-review-test-symlink-out-of-tree ()
+  "A path through a symlink that leads out of the tree is not hashed or opened."
+  (diff-review-test--with-repo
+    (let* ((outside (make-temp-file "diff-review-outside" t))
+           (secret (expand-file-name "secret" outside)))
+      (unwind-protect
+          (progn
+            (diff-review-test--write secret "SECRET-KEY-123\n")
+            (make-symbolic-link outside (expand-file-name "out" repo))
+            (make-symbolic-link secret (expand-file-name "key" repo))
+            (diff-review-test--git "add" "key")
+            (diff-review-test--write
+             "review.json"
+             (concat "{\"format\": \"diff-review/1\", \"base\": \"main\", \"comments\": ["
+                     "{\"id\": \"x1\", \"path\": \"out/secret\", \"lines\": [1, 1], \"author\": \"agent\", \"body\": \"dir\"}, "
+                     "{\"id\": \"x2\", \"path\": \"key\", \"lines\": [1, 1], \"author\": \"agent\", \"body\": \"link\"}"
+                     "]}"))
+            (diff-review-test--at-a repo)
+            (with-current-buffer (diff-review--review-buffer)
+              (should-not (diff-review--file-index "out/secret"))
+              ;; The symlink git lists is in the review, but never opened.
+              (should-error (diff-review--open (diff-review--file-index "key"))
+                            :type 'user-error))
+            ;; Nor is a buffer of a file outside, however it joined the review.
+            (let ((review (diff-review--review-buffer)))
+              (with-current-buffer (find-file-noselect secret)
+                (setq diff-review--review review
+                      diff-review--file-path "key")
+                (should-error (diff-review--buffer-blob))
+                (kill-buffer)))
+            (should-not (find-buffer-visiting secret))
+            (should-not (diff-review-test--in-objects-p repo secret)))
+        (delete-directory outside t)))))
+
+(ert-deftest diff-review-test-symlink-in-tree-visited-by-truename ()
+  "A symlink to a file in the tree, visited by its truename, takes comments."
+  (diff-review-test--with-repo
+    (diff-review-test--write "real.txt" "r\n")
+    (make-symbolic-link "real.txt" (expand-file-name "link.txt" repo))
+    (diff-review-test--git "add" "real.txt" "link.txt")
+    (diff-review-test--git "commit" "-q" "-m" "links")
+    (diff-review-test--write
+     "review.json"
+     (concat "{\"format\": \"diff-review/1\", \"base\": \"main\", \"comments\": ["
+             "{\"id\": \"x1\", \"path\": \"link.txt\", \"lines\": [1, 1], \"author\": \"agent\", \"body\": \"l\"}"
+             "]}"))
+    (let ((find-file-visit-truename t))
+      (diff-review-test--at-a repo)
+      (with-current-buffer (diff-review--review-buffer)
+        (with-current-buffer (diff-review--open (diff-review--file-index "link.txt"))
+          (should (equal buffer-file-name (expand-file-name "real.txt" (file-truename repo))))
+          (should (equal (mapcar #'car (diff-review-test--threads)) '("l"))))))))
+
 (ert-deftest diff-review-test-thread-follows-its-lines ()
   "A thread written against an older blob maps its lines; one inside a change is outdated."
   (diff-review-test--with-repo

@@ -209,6 +209,8 @@ Without a background of its own, it takes `diff-review-comment's.")
 (defvar-local diff-review--index nil "Index of the file shown, or nil for none.")
 (defvar-local diff-review--viewed nil "Hash table of path to the blob hash it was viewed at.")
 (defvar-local diff-review--comments nil "Vector of the comments, hash tables as parsed.")
+(defvar-local diff-review--ignored nil
+  "Vector of the comments whose path is not one in the tree, written back as read.")
 (defvar-local diff-review--sidebar nil "The sidebar buffer, once created.")
 (defvar-local diff-review--sidebar-enabled nil "Whether this review shows its sidebar.")
 (defvar-local diff-review--sidebar-width nil "The width of this review's sidebar, in columns.")
@@ -271,6 +273,25 @@ starts with a dash above all, could be read as an option."
                   (string-match-p "\\`[-/]\\|/\\'\\|\\.\\'\\|//\\|\\.\\.\\|@{\\|\\`@\\'" name)
                   (string-match-p "[[:cntrl:] ~^:?*[\\\\\x7f]" name)
                   (string-match-p "\\(?:\\`\\|/\\)\\.\\|\\.lock\\(?:/\\|\\'\\)" name))))))
+
+(defun diff-review--path-p (string)
+  "Whether STRING is a relative path that stays in its tree.
+No absolute or ~ name, no empty, . or .. part, no .git part, which git
+never tracks, no newline or NUL: a comment's path comes from the review
+file, which an agent may write."
+  (and (stringp string)
+       (not (string-match-p "[\n\0]" string))
+       (not (string-prefix-p "~" string))
+       (not (file-name-absolute-p string))
+       (not (seq-some (lambda (part) (member (downcase part) '("" "." ".." ".git")))
+                      (split-string string "/")))))
+
+(defun diff-review--in-tree-p (file path)
+  "Whether FILE, PATH in some tree, is inside that tree once symlinks resolve.
+A symlink in the tree may point out of it."
+  (let ((file (expand-file-name file)))
+    (and (string-suffix-p (concat "/" path) file)
+         (file-in-directory-p file (substring file 0 (- (length path)))))))
 
 (defun diff-review--git-maybe (&rest args)
   "Run git with ARGS in `default-directory': its output, or nil when it fails."
@@ -471,6 +492,10 @@ As (PATH . HASH); a path git has not is left to the overview's list."
   (delq nil
         (mapcar (lambda (path)
                   (and (not (member path listed))
+                       ;; Hashing the worktree's file follows a symlink in it.
+                       (or diff-review--tip
+                           (diff-review--in-tree-p (expand-file-name path diff-review--root)
+                                                   path))
                        (when-let* ((hash (ignore-errors
                                            (car (diff-review--hashes (list path))))))
                          (cons path hash))))
@@ -516,7 +541,13 @@ As (PATH . HASH); a path git has not is left to the overview's list."
           diff-review--head (gethash "head" data)
           diff-review--viewed (gethash "viewed" data)
           diff-review--comments (let ((comments (gethash "comments" data)))
-                                  (if (vectorp comments) comments [])))))
+                                  (if (vectorp comments) comments [])))
+    ;; One off the tree is never hashed, listed or opened, but kept in the file.
+    (let ((usable (lambda (c) (or (not (hash-table-p c))
+                                  (null (gethash "path" c))
+                                  (diff-review--path-p (gethash "path" c))))))
+      (setq diff-review--ignored (vconcat (seq-remove usable diff-review--comments))
+            diff-review--comments (vconcat (seq-filter usable diff-review--comments))))))
 
 (defun diff-review--write ()
   "Write the buffer's state to its file, leaving the buffer unmodified.
@@ -607,7 +638,7 @@ appending beside Emacs loses nothing.  The review buffer must be current."
   (unless (verify-visited-file-modtime)
     (diff-review--revert))
   (funcall fn)
-  (puthash "comments" diff-review--comments diff-review--data)
+  (puthash "comments" (vconcat diff-review--comments diff-review--ignored) diff-review--data)
   (diff-review--write)
   (unless (seq-every-p (lambda (c) (or (null (gethash "path" c))   ; a file new to the review
                                        (diff-review--file-index (gethash "path" c))))
@@ -1548,6 +1579,7 @@ file when another review holds the commit's throwaway."
                            (owner (and buffer (buffer-local-value 'diff-review--review buffer))))
                       (and (file-exists-p name)   ; a sparse checkout omits
                            (not (file-symlink-p name))
+                           (diff-review--in-tree-p name path)
                            (equal (ignore-errors
                                     (diff-review--git-at dir "status" "--porcelain" "--" path))
                                   "")
@@ -1593,7 +1625,10 @@ must be current."
 The review buffer must be current."
   (cond ((equal (plist-get file :status) "D") (diff-review--blob-for file))
         (diff-review--head (diff-review--head-buffer file))
-        (t (find-file-noselect (expand-file-name (plist-get file :path) diff-review--root)))))
+        (t (let ((name (expand-file-name (plist-get file :path) diff-review--root)))
+             (unless (diff-review--in-tree-p name (plist-get file :path))
+               (user-error "That file is outside the repository"))
+             (find-file-noselect name)))))
 
 (defun diff-review--refresh-files ()
   "Bring this review's open files up to date after a scan.
@@ -1837,6 +1872,14 @@ something to start from."
   (or diff-review--blob
       (let ((default-directory (diff-review--in-review diff-review--root))
             (path diff-review--file-path))
+        ;; -w stores the text in the repository, where an agent can read it.
+        (unless (and buffer-file-name
+                     (or (diff-review--in-tree-p buffer-file-name path)
+                         ;; Visited by its truename: a symlink to a file in the tree.
+                         (seq-some (lambda (dir) (and dir (file-in-directory-p buffer-file-name dir)))
+                                   (diff-review--in-review
+                                     (list diff-review--root diff-review--worktree)))))
+          (error "This buffer is not a file of the review's tree"))
         (save-restriction
           (widen)
           (string-trim
