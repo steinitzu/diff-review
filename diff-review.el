@@ -589,6 +589,36 @@ there names a root its reader can reach."
         (user-error "The review directory is not on the repository's host"))
       dir)))
 
+(defun diff-review--check-filed (root data)
+  "Refuse the review file unless it is where a review of ROOT is filed.
+That is in ROOT's repository, its work tree or git directory, or where
+the layout puts the review of DATA's head, or of its range, under
+`diff-review-directory' or review/.  Git obeys the configuration of the
+repository it runs in: until then only rev-parse and worktree list run
+at ROOT, which read it without running anything."
+  (let* ((file (and buffer-file-name (file-truename buffer-file-name)))
+         (common (lambda (dir) (ignore-errors (diff-review--common-dir dir))))
+         (own (and file (funcall common (file-name-directory file)))))
+    (unless (and file
+                 (or (and own (equal own (funcall common root)))
+                     (member file (diff-review--filed-at root data))))
+      (user-error "Not a review file: it is not where its root's reviews are"))))
+
+(defun diff-review--filed-at (root data)
+  "The truenames where the review of DATA's head, or its range, at ROOT goes.
+Under `diff-review-directory' and under review/, where one made before
+it was set still is.  A range review's base is its oldest commit's parent."
+  (let ((head (gethash "head" data))
+        (base (gethash "base" data))
+        files)
+    (when (diff-review--revision-p head)
+      (dolist (diff-review-directory (seq-uniq (list diff-review-directory nil)))
+        (push (ignore-errors (diff-review--branch-file root head)) files)
+        (when (and (diff-review--revision-p base) (string-suffix-p "^" base))
+          (push (ignore-errors (diff-review--range-file root (substring base 0 -1) head))
+                files))))
+    (mapcar #'file-truename (delq nil files))))
+
 (defun diff-review--read ()
   "Parse the review file in the current buffer into the buffer's state.
 On an error there is none, so nothing stale is written over the file."
@@ -606,12 +636,16 @@ On an error there is none, so nothing stale is written over the file."
       (user-error "Not a review file: comments is not an array"))
     ;; A root that is gone, a removed worktree's, gives way to the main one.
     (setq diff-review--root
-          (or (diff-review--file-root (gethash "root" data))
+          (or (when-let* ((root (diff-review--file-root (gethash "root" data))))
+                (diff-review--check-filed root data)
+                root)
               (when-let* ((file buffer-file-name)
                           (dir (file-name-directory file))
                           (top (or (diff-review--toplevel dir) (diff-review--main-worktree dir))))
                 ;; There, the repository holding the file is the notes', not the review's.
-                (when-let* ((reviews (diff-review--directory top)))
+                ;; A function is asked about review roots only.
+                (when-let* (((stringp diff-review-directory))
+                            (reviews (diff-review--directory top)))
                   (when (file-in-directory-p file reviews)
                     (user-error "The review names no root that exists")))
                 top)
@@ -1324,9 +1358,39 @@ and \\[diff-review-toggle-sidebar] shows or hides the sidebar.
   (auto-revert-mode 1)
   (diff-review--load))
 
+(defvar diff-review--anywhere nil
+  "The truename of the review `diff-review-find-file' visits, wherever it is.")
+
+;; Only where reviews are filed: a download or an archive opens as JSON.  A
+;; function's directory is not known before the root: there, the check of
+;; where the file is, on reading it, decides.  One entry, this one: a newer
+;; version, loaded over one that matched anywhere, replaces its entry.
 ;;;###autoload
-(add-to-list 'magic-mode-alist
-             (cons "\\`\\s-*{\\s-*\"format\"\\s-*:\\s-*\"diff-review/" #'diff-review-mode))
+(setq magic-mode-alist
+      (cons (cons (lambda ()
+                    (and buffer-file-name
+                         (looking-at "\\`\\s-*{\\s-*\"format\"\\s-*:\\s-*\"diff-review/")
+                         (let ((dir (bound-and-true-p diff-review-directory))
+                               (file (file-name-directory buffer-file-name))
+                               (anywhere (bound-and-true-p diff-review--anywhere)))
+                           (or (and anywhere (equal (file-truename buffer-file-name) anywhere))
+                               ;; A bare repository's git directory is NAME.git.
+                               (string-match-p "\\.git/review/" file)
+                               (functionp dir)
+                               (and (stringp dir)
+                                    (if (file-name-absolute-p dir)
+                                        (file-in-directory-p file (expand-file-name dir))
+                                      ;; Relative to a folder known only with the root;
+                                      ;; "." or ".." alone names none.
+                                      (let ((rel (replace-regexp-in-string
+                                                  "\\`\\(?:\\.\\.?\\(?:/+\\|\\'\\)\\)+" "" dir)))
+                                        (or (equal rel "")
+                                            (string-search
+                                             (concat "/" (file-name-as-directory
+                                                          (directory-file-name rel)))
+                                             file)))))))))
+                  #'diff-review-mode)
+            (rassq-delete-all #'diff-review-mode magic-mode-alist)))
 
 (defun diff-review--leave (buffer leave)
   "Call LEAVE, then show what came before BUFFER in the windows that showed it.
@@ -2586,7 +2650,11 @@ caller's choice."
                  (viewed . ,(make-hash-table)))))
       (json-pretty-print-buffer)
       (insert "\n")))
-  (find-file file))
+  (let ((diff-review--anywhere (file-truename file)))
+    (find-file file)
+    ;; Visited before, where reviews are not filed: the name picked the mode.
+    (unless (derived-mode-p 'diff-review-mode)
+      (normal-mode))))
 
 (defun diff-review--root-here ()
   "The root of the repository `default-directory' is in, or an error."

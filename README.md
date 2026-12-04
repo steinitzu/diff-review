@@ -41,7 +41,8 @@ always asks.
 `M-x diff-review-find-file` visits a review file anywhere, creating it when it
 does not exist. Such a review is of the worktree's uncommitted changes against
 the base. From Lisp, `(diff-review-find-file FILE ROOT BASE HEAD)` reviews
-HEAD against BASE at ROOT, for any commit range.
+HEAD against BASE at ROOT, for any commit range; FILE is then in ROOT's
+repository, or where the layout below files that review.
 
 ### Where reviews live
 
@@ -65,6 +66,15 @@ offered to move there the first time it is opened. For a repository on
 another host, a directory with no host is on that host, and one on a different
 host is refused. Throwaway worktrees
 stay under the `.git`.
+
+Visiting a review file starts the review only where reviews are filed:
+under a `.git/review/` (a bare repository's `NAME.git/review/`), or in
+`diff-review-directory` (anywhere, when it is a function). Elsewhere it
+opens as JSON; `M-x diff-review-find-file` opens it as a review. A file
+naming another repository as its `root` is read only where that
+repository's review of its head, or its range, goes, in the directory or
+under the `.git`: a file can't send git to run in a repository it has no
+business with.
 
 `(diff-review-file-for ROOT BRANCH)` returns the path from Lisp; an agent
 without Emacs builds the same path from the layout above.

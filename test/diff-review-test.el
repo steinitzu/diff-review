@@ -177,7 +177,8 @@ The repository has two commits and a dirty worktree touching two files."
           (let ((err (should-error (diff-review-test--file-root file root)
                                    :type 'user-error)))
             (should-not (string-match-p "evil" (error-message-string err))))
-          (ignore-errors (kill-buffer (find-file-noselect file)))   ; the whole open
+          (ignore-errors (diff-review-find-file file))   ; the whole open
+          (ignore-errors (kill-buffer (find-buffer-visiting file)))
           (should-not seen))
       (advice-remove 'tramp-file-name-handler spy)
       (delete-directory dir t))))
@@ -205,7 +206,7 @@ The repository has two commits and a dirty worktree touching two files."
         (should-not (diff-review-test--file-root file root)))
       (diff-review-test--write file (format "{\"format\": \"diff-review/1\", \"root\": %S}"
                                             (expand-file-name "src/" repo)))
-      (with-current-buffer (find-file-noselect file)
+      (with-current-buffer (progn (diff-review-find-file file) (current-buffer))
         (should (diff-review-test--same-file-p diff-review--root repo))))))
 
 (ert-deftest diff-review-test-root-a-toplevel ()
@@ -1720,6 +1721,162 @@ a file there without a usable root is refused, never taken as the notes'."
                                     (base . "main") (head . "feature"))))
           (should-error (diff-review--read) :type 'user-error)
           (set-buffer-modified-p nil))))))
+
+;;;; Where a review is filed
+
+(defmacro diff-review-test--git-calls (&rest body)
+  "Run BODY; the (DIRECTORY . ARGS) of the git calls it made, in order."
+  (declare (indent 0))
+  `(let (calls)
+     (cl-letf* ((process-file (symbol-function 'process-file))
+                ((symbol-function 'process-file)
+                 (lambda (program &optional infile buffer display &rest args)
+                   (when (equal program "git")
+                     (push (cons (file-truename default-directory) args) calls))
+                   (apply process-file program infile buffer display args))))
+       ,@body)
+     (nreverse calls)))
+
+(ert-deftest diff-review-test-download-is-json ()
+  "A review's JSON outside where reviews are filed opens as JSON, running
+no git in the repository it names; visited as a review, it is refused, and
+only git that runs nothing of the repository's ran there."
+  (diff-review-test--with-repo
+    (let* ((dl (file-name-as-directory (make-temp-file "diff-review-downloads" t)))
+           (file (expand-file-name "data.json" dl))
+           (in-repo (lambda (calls)
+                      (seq-filter (lambda (c) (equal (car c) (file-truename repo))) calls))))
+      (unwind-protect
+          (progn
+            (diff-review-test--write
+             file (format "{\"format\": \"diff-review/1\", \"root\": %S, \"base\": \"main\"}"
+                          repo))
+            (dolist (diff-review-directory (list nil "/elsewhere/reviews" "reviews"))
+              (should-not (funcall in-repo
+                                   (diff-review-test--git-calls
+                                     (with-current-buffer (find-file-noselect file)
+                                       (should-not (derived-mode-p 'diff-review-mode))
+                                       (kill-buffer))))))
+            (let* ((messages nil)
+                   (calls (cl-letf (((symbol-function 'message)
+                                     (lambda (&rest args)
+                                       (when (car args) (push (apply #'format args) messages)))))
+                            (diff-review-test--git-calls (diff-review-find-file file)))))
+              (should-not diff-review--data)
+              (should (seq-every-p (lambda (c) (member (cadr c) '("rev-parse" "worktree")))
+                                   (funcall in-repo calls)))
+              (should (seq-some (lambda (m) (string-search "not where its root" m)) messages))
+              (should-not (seq-some (lambda (m) (string-search repo m)) messages))
+              (kill-buffer)))
+        (delete-directory dl t)))))
+
+(ert-deftest diff-review-test-filed-where-the-layout-says ()
+  "A review out of its repository is read only where the layout puts the
+review of its root's head, or its range: in the directory, or in review/."
+  (diff-review-test--with-repo
+    (let* ((wt (diff-review-test--worktree repo "wt" "-b" "feature"))
+           (other (file-name-as-directory (concat (directory-file-name repo) "-other")))
+           (diff-review-directory (diff-review-test--notes repo))
+           (two (diff-review--git-at repo "rev-parse" "HEAD"))
+           (json (lambda (root head &optional base)
+                   (json-serialize `((format . ,diff-review-format) (root . ,root)
+                                     (base . ,(or base "main")) (head . ,head))))))
+      (diff-review-test--commit-in wt "a.txt" "x\n" "feature one")
+      (make-directory other)
+      (let ((default-directory other)) (diff-review-test--git "init" "-q" "-b" "main"))
+      (pcase-dolist (`(,file ,head ,base)
+                     `((,(diff-review-file-for repo "feature") "feature")
+                       (,(diff-review--range-file repo two two) ,two ,(concat two "^"))
+                       (,(let ((diff-review-directory nil)) (diff-review-file-for repo "feature"))
+                        "feature")))
+        (diff-review-test--write file (funcall json repo head base))
+        (with-current-buffer (find-file-noselect file)
+          (should (derived-mode-p 'diff-review-mode))
+          (should (diff-review-test--same-file-p diff-review--root repo))
+          (kill-buffer)))
+      ;; In the directory, but not where its root's review goes.
+      (pcase-dolist (`(,file ,root ,head)
+                     `((,(diff-review-file-for repo "feature") ,other "feature")
+                       (,(diff-review-file-for repo "feature") ,repo "main")
+                       (,(diff-review-file-for repo "x") ,repo "feature")))
+        (with-temp-buffer
+          (setq buffer-file-name file)
+          (insert (funcall json root head))
+          (let ((err (should-error (diff-review--read) :type 'user-error)))
+            (should-not (string-search (directory-file-name root) (cadr err))))
+          (set-buffer-modified-p nil))))))
+
+;; Not a git call above but what it runs: a repository's config runs these.
+(ert-deftest diff-review-test-planted-config-runs-nothing ()
+  "A review naming a repository it is not filed for runs nothing that
+repository's config names, wherever the review is visited from."
+  (diff-review-test--with-repo
+    (let* ((top (file-name-as-directory (make-temp-file "diff-review-planted" t)))
+           (evil (expand-file-name "evil/" top))
+           (script (expand-file-name "run.sh" top))
+           (ran (expand-file-name "ran" top)))
+      (unwind-protect
+          (progn
+            (diff-review-test--write script (format "#!/bin/sh\ntouch %S\nexit 1\n" ran))
+            (set-file-modes script #o755)
+            (make-directory evil)
+            (let ((default-directory evil))
+              (diff-review-test--git "init" "-q" "-b" "main")
+              (diff-review-test--write ".gitattributes" "* filter=x diff=x\n")
+              (diff-review-test--git "add" ".")
+              (diff-review-test--git "commit" "-q" "-m" "one")
+              (diff-review-test--write "a.txt" "one\n")
+              (diff-review-test--git "add" ".")
+              (diff-review-test--git "commit" "-q" "-m" "two")
+              (diff-review-test--write "a.txt" "two\n")
+              (dolist (key '("core.fsmonitor" "diff.external" "diff.x.textconv"
+                             "filter.x.clean" "filter.x.smudge"))
+                (diff-review-test--git "config" key script)))
+            (pcase-dolist (`(,diff-review-directory ,file)
+                           `((nil ,(expand-file-name "dl/data.json" top))
+                             (nil ,(expand-file-name ".git/review/main.json" repo))
+                             (,(expand-file-name "reviews/" top)
+                              ,(expand-file-name "reviews/evil-not/main.json" top))))
+              (diff-review-test--write
+               file (format "{\"format\": \"diff-review/1\", \"root\": %S, \"base\": \"main~1\"}"
+                            evil))
+              (ignore-errors (kill-buffer (find-file-noselect file)))
+              (ignore-errors (diff-review-find-file file))
+              (ignore-errors (kill-buffer (find-buffer-visiting file)))
+              (should-not (file-exists-p ran)))
+            ;; The script runs where git refreshes the index: the test sees it.
+            (let ((default-directory evil)) (call-process "git" nil nil nil "status"))
+            (should (file-exists-p ran)))
+        (delete-directory top t)))))
+
+;; Assumes there is no symlink in /x or /dl.
+(ert-deftest diff-review-test-magic-where-filed ()
+  "The mode starts by itself for a review's JSON only where reviews are
+filed, a bare repository's review/ and a relative directory with .. in
+it included, and anywhere for the one file `diff-review-find-file' visits.
+Loaded again, the package leaves one entry, its own."
+  (let ((magic (car (rassq #'diff-review-mode magic-mode-alist))))
+    (pcase-dolist (`(,dir ,anywhere ,file ,expected)
+                   '((nil nil "/x/app.git/review/b.json" t)
+                     (nil nil "/x/app/.git/review/b.json" t)
+                     (nil nil "/dl/b.json" nil)
+                     ("../notes/reviews" nil "/x/notes/reviews/app/b.json" t)
+                     ("../notes/reviews" nil "/x/reviews/app/b.json" nil)
+                     (".." nil "/x/app/b.json" t)
+                     ("./" nil "/x/app/b.json" t)
+                     (nil "/dl/a.json" "/dl/b.json" nil)
+                     (nil "/dl/b.json" "/dl/b.json" t)))
+      (with-temp-buffer
+        (insert "{\"format\": \"diff-review/1\"}")
+        (goto-char (point-min))
+        (let ((buffer-file-name file)
+              (diff-review-directory dir)
+              (diff-review--anywhere anywhere))
+          (should (eq (and (funcall magic) t) expected))))))
+  (let ((magic-mode-alist (list (cons "\\`{" #'diff-review-mode) '("x" . js-json-mode))))
+    (load (locate-library "diff-review.el" t) nil t)
+    (should (equal (mapcar #'cdr magic-mode-alist) '(diff-review-mode js-json-mode)))
+    (should (functionp (caar magic-mode-alist)))))
 
 (ert-deftest diff-review-test-review-directory-move ()
   "A review left in the common git directory is offered to move; on no, a new one."
