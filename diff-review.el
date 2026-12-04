@@ -188,6 +188,12 @@ Without a background of its own, the background of `diff-removed' is used.")
   "Face for the status letter of a deleted file.")
 (defface diff-review-file-changed '((t :inherit (bold warning)))
   "Face for the status letter of a modified, renamed or copied file.")
+(defface diff-review-count-added '((t :inherit success :weight normal))
+  "Face of an added-lines count in a list or summary.")
+(defface diff-review-count-removed '((t :inherit error :weight normal))
+  "Face of a removed-lines count in a list or summary.")
+(defface diff-review-directory '((t :inherit font-lock-function-name-face))
+  "Face of a directory in the file tree.")
 (defface diff-review-unchanged '((t :inherit shadow))
   "Face for the line that stands for folded unchanged lines.")
 (defface diff-review-comment '((t :inherit (font-lock-comment-face highlight) :extend t))
@@ -995,9 +1001,9 @@ then the thread is outdated, as a pull request page says."
     (_ 'diff-review-file-changed)))
 
 (defun diff-review--counts (added removed)
-  "+ADDED and −REMOVED, in the diff indicator faces."
-  (concat (propertize (format "+%d" added) 'face 'diff-indicator-added) " "
-          (propertize (format "%s%d" (diff-review--glyph "−" "-") removed) 'face 'diff-indicator-removed)))
+  "+ADDED and −REMOVED, in the count faces."
+  (concat (propertize (format "+%d" added) 'face 'diff-review-count-added) " "
+          (propertize (format "%s%d" (diff-review--glyph "−" "-") removed) 'face 'diff-review-count-removed)))
 
 (defun diff-review--sum (files key)
   "The sum of KEY over the plists FILES."
@@ -1113,7 +1119,7 @@ A directory holding only a directory is merged with it, as in a/b."
             (propertize (concat name "/")
                         'face (if (seq-every-p #'diff-review--viewed-p files)
                                   'shadow
-                                'font-lock-comment-face))
+                                'diff-review-directory))
             (diff-review--stats files)))
         (diff-review--insert-tree child (concat indent "  "))))))
 
