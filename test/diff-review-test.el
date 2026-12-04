@@ -2826,5 +2826,32 @@ Once fixed, the next reread takes it again."
         (diff-review-approve)
         (should (equal (alist-get 'state (diff-review-test--verdict review)) "approved"))))))
 
+(ert-deftest diff-review-test-reload ()
+  "A reload brings in new faces, keys and defaults, and keeps what the user set."
+  (require 'diff-review-dev)
+  (let ((map diff-review-mode-map)
+        (sidebar-map diff-review-sidebar-mode-map)
+        (context diff-review-context)
+        (width diff-review-sidebar-width))
+    (unwind-protect
+        (progn
+          ;; As if the source had a different face, key and default before.
+          (face-spec-set 'diff-review-directory '((t :inherit bold)) 'face-defface-spec)
+          (keymap-set map "n" #'ignore)
+          (put 'diff-review-context 'standard-value '(5))
+          (setq diff-review-context 5)
+          (setq diff-review-sidebar-width 50)   ; the user's own
+          (diff-review-reload)
+          (should (equal (face-default-spec 'diff-review-directory)
+                         '((t :inherit font-lock-function-name-face))))
+          (should (eq diff-review-mode-map map))         ; the object buffers hold
+          (should (eq diff-review-sidebar-mode-map sidebar-map))
+          (should (eq (keymap-lookup map "n") #'diff-review-next-file))
+          (should (eq (keymap-lookup sidebar-map "n") #'diff-review-next-file))
+          (should (= diff-review-context 3))
+          (should (= diff-review-sidebar-width 50)))
+      (setq diff-review-context context
+            diff-review-sidebar-width width))))
+
 (provide 'diff-review-test)
 ;;; diff-review-test.el ends here
