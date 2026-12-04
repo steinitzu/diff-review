@@ -422,7 +422,8 @@ the branch may have moved on since."
   (delq nil (list diff-review--base diff-review--tip)))
 
 (defun diff-review--hashes (paths &optional rev)
-  "The blob hashes of the files at PATHS, at REV or the tip, in one git call."
+  "The blob hashes of the files at PATHS, at REV or the tip.
+One git call, and one for each symlink in the worktree."
   (setq rev (or rev diff-review--tip))
   (cond
    ((null paths) nil)
@@ -433,13 +434,57 @@ the branch may have moved on since."
                          (mapcar (lambda (p) (concat rev ":" p)) paths))
                   "\n" t))
    (t
-    (let ((default-directory diff-review--root))
-      (with-temp-buffer
-        (insert (string-join paths "\n") "\n")
-        (unless (zerop (call-process-region (point-min) (point-max) "git" t t nil
-                                            "hash-object" "--stdin-paths"))
-          (error "Git hash-object: %s" (string-trim (buffer-string))))
-        (split-string (buffer-string) "\n" t))))))
+    (let* ((default-directory diff-review--root)
+           ;; Git's blob of a symlink is its target's name; hash-object follows it.
+           (links (mapcar (lambda (p) (file-symlink-p (concat (file-name-as-directory
+                                                                diff-review--root)
+                                                               p)))
+                          paths))
+           (files (cl-loop for p in paths for link in links unless link collect p))
+           (hashes (and files
+                        (split-string
+                         ;; Quoted, git unquotes a line: a name may hold a newline.
+                         (diff-review--git-input
+                          (mapconcat (lambda (p) (concat (diff-review--quote p) "\n")) files "")
+                          "hash-object" "--stdin-paths")
+                         "\n" t))))
+      (mapcar (lambda (link)
+                (if link
+                    (string-trim (diff-review--git-input
+                                  (encode-coding-string link (or file-name-coding-system
+                                                                 default-file-name-coding-system))
+                                  "hash-object" "--stdin" "--no-filters"))
+                  (pop hashes)))
+              links)))))
+
+(defun diff-review--quote (path)
+  "PATH as a C-quoted string, as git reads one line of a list of paths."
+  (concat "\"" (replace-regexp-in-string
+              "[\"\\\n\r]"
+              (lambda (c) (pcase c ("\n" "\\n") ("\r" "\\r") (_ (concat "\\" c))))
+              path t t)
+          "\""))
+
+(defun diff-review--git-input (text &rest args)
+  "Run git with ARGS in `default-directory' on input TEXT; return its output.
+TEXT goes through a file on git's host: `call-process-region' would run
+git on this one, in the wrong directory when that one is remote.  A
+unibyte TEXT is written as it is, already encoded.  Stderr is kept out
+of the output, git may warn there, but not out of an error."
+  (let ((file (make-nearby-temp-file "diff-review")))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((coding-system-for-write (if (multibyte-string-p text)
+                                             (cdr default-process-coding-system)
+                                           'no-conversion)))
+            (write-region text nil file nil 'silent))
+          (unless (zerop (apply #'process-file "git" file '(t nil) nil args))
+            ;; Again for git's message: only a failure pays for it.
+            (erase-buffer)
+            (apply #'process-file "git" file t nil args)
+            (error "Git %s: %s" (string-join args " ") (string-trim (buffer-string))))
+          (buffer-string))
+      (delete-file file))))
 
 (defun diff-review--scan ()
   "Fill the file vector from git: a handful of calls for any number of files."
@@ -565,10 +610,14 @@ The file may be an agent's: one that is not is set aside."
              (and (vectorp lines) (= (length lines) 2)
                   (fixnump (aref lines 0)) (fixnump (aref lines 1))
                   (<= 1 (aref lines 0) (aref lines 1)))))
-       (memq (gethash "resolved" c) '(nil t))
+       (memq (gethash "resolved" c) '(nil t :false))
        (let ((replies (gethash "replies" c)))
          (or (null replies)
              (and (vectorp replies) (seq-every-p #'diff-review--message-p replies))))))
+
+(defun diff-review--resolved-p (comment)
+  "Whether COMMENT is resolved: its file may say false, as an agent writes it."
+  (eq (gethash "resolved" comment) t))
 
 (defun diff-review--directory (root &optional main)
   "The `diff-review-directory' of the repository at ROOT, or nil for review/.
@@ -624,7 +673,7 @@ it was set still is.  A range review's base is its oldest commit's parent."
 On an error there is none, so nothing stale is written over the file."
   (setq diff-review--data nil)
   (let ((data (condition-case err
-                  (json-parse-string (buffer-string) :null-object nil :false-object nil)
+                  (json-parse-string (buffer-string) :null-object nil :false-object :false)
                 (error (user-error "Not a review file: %s" (error-message-string err))))))
     (unless (hash-table-p data)
       (user-error "Not a review file: not a JSON object"))
@@ -688,7 +737,7 @@ A file someone wrote since it was read is reread, not written over:
   (when diff-review--data
     (let* ((file buffer-file-name)
            (buffer (current-buffer))
-           ;; Parsed null and false are nil: written back as null, not as {}.
+           ;; Parsed null is nil: written back as null, not as {}.
            (json (json-serialize diff-review--data :null-object nil)) ; here: no data in the temp buffer
            (modtime (with-temp-buffer
                       (insert json)
@@ -809,7 +858,7 @@ taken too, and FN called again.  The review buffer must be current."
 
 (defun diff-review--open-count (comments)
   "How many of COMMENTS are not resolved."
-  (seq-count (lambda (c) (not (gethash "resolved" c))) comments))
+  (seq-count (lambda (c) (not (diff-review--resolved-p c))) comments))
 
 (defun diff-review--file-index (path)
   "The index of PATH among the review's files, or nil."
@@ -1078,7 +1127,7 @@ A directory holding only a directory is merged with it, as in a/b."
   "The overview line of COMMENT: where it is, who wrote it, how it starts."
   (let* ((path (gethash "path" comment))
          (lines (diff-review--comment-lines comment))
-         (resolved (gethash "resolved" comment))
+         (resolved (diff-review--resolved-p comment))
          (replies (length (or (gethash "replies" comment) []))))
     (propertize
      (concat
@@ -2134,13 +2183,14 @@ something to start from."
           (error "This buffer is not a file of the review's tree"))
         (save-restriction
           (widen)
-          (string-trim
-           (with-output-to-string
-             ;; stderr dropped: with -w git may warn there, e.g. about line endings
-             (unless (zerop (call-process-region (point-min) (point-max) "git" nil
-                                                 (list standard-output nil) nil
-                                                 "hash-object" "-w" "--stdin" "--path" path))
-               (error "Git hash-object failed"))))))))
+          ;; Encoded as it would be saved: the blob of the file on disk, a
+          ;; latin-1 or CRLF one too.
+          (string-trim (diff-review--git-input
+                        (encode-coding-string (buffer-string)
+                                              (merge-coding-systems
+                                               (or buffer-file-coding-system 'undecided)
+                                               (cdr default-process-coding-system)))
+                        "hash-object" "-w" "--stdin" "--path" path))))))
 
 (defun diff-review--thread-lines (comment blob)
   "Where COMMENT draws in a buffer showing BLOB: (FIRST LAST STALE).
@@ -2197,7 +2247,7 @@ margin; the keys are hinted where they are bound, in a file."
                                                      width nil nil (diff-review--glyph "…" "..."))
                            (and (> (length replies) 0)
                                 (propertize (format "  +%d" (length replies)) 'face 'shadow))))
-                 (and (gethash "resolved" comment)
+                 (and (diff-review--resolved-p comment)
                       (propertize (concat "  " (diff-review--glyph "✓" "*") " resolved")
                                   'face 'success))
                  (and stale (propertize "  outdated" 'face 'warning))))))
@@ -2378,7 +2428,7 @@ The table at point may be stale once someone else's write is taken."
   (interactive)
   (diff-review--change-comment
    (diff-review--thread-here)
-   (lambda (c) (if (gethash "resolved" c) (remhash "resolved" c) (puthash "resolved" t c)))))
+   (lambda (c) (if (diff-review--resolved-p c) (remhash "resolved" c) (puthash "resolved" t c)))))
 
 (defun diff-review-toggle-threads ()
   "Draw every thread of the review open, or only the ones at point again."
@@ -2771,7 +2821,8 @@ Out of the git directory, a file without a root would be refused."
                 (insert-file-contents old)
                 (ignore-errors (json-parse-buffer))))
         (buffer (find-buffer-visiting old)))
-    (if (not (and (hash-table-p data) (not (gethash "root" data))))
+    ;; Null, or false, names no root either.
+    (if (not (and (hash-table-p data) (not (stringp (gethash "root" data)))))
         (rename-file old file)
       (puthash "root" root data)
       ;; The new file whole before the old goes: never a rootless one there.

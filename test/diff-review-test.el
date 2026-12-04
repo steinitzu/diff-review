@@ -142,6 +142,39 @@ The repository has two commits and a dirty worktree touching two files."
     (cl-letf (((symbol-function 'process-file) (lambda (&rest _) 128)))
       (should-not (diff-review--toplevel (concat prefix "/outside/"))))))
 
+;; call-process-region runs git here, in this host's home, when the root is remote.
+(ert-deftest diff-review-test-remote-hashes ()
+  "A remote worktree's files, and a symlink's target, are hashed on its host."
+  (diff-review-test--with-remote-paths
+    (let ((diff-review--root (concat prefix "/work/repo/"))
+          (diff-review--tip nil)
+          (input (make-temp-file "diff-review-test"))
+          calls)
+      (unwind-protect
+          (cl-letf (((symbol-function 'call-process-region)
+                     (lambda (&rest _) (error "Ran locally")))
+                    ((symbol-function 'make-nearby-temp-file)
+                     (lambda (&rest _)
+                       (should (equal default-directory diff-review--root))
+                       input))
+                    ((symbol-function 'file-symlink-p)
+                     (lambda (file) (and (string-suffix-p "/link" file) "target")))
+                    ((symbol-function 'process-file)
+                     (lambda (_program infile _output _display &rest args)
+                       (should (equal default-directory diff-review--root))
+                       (should (equal infile input))
+                       (push (cons args (with-temp-buffer
+                                          (insert-file-contents infile)
+                                          (buffer-string)))
+                             calls)
+                       (insert (if (member "--stdin-paths" args) "h1\nh2\n" "h3\n"))
+                       0)))
+            (should (equal (diff-review--hashes '("a" "link" "b\nc")) '("h1" "h3" "h2")))
+            (should (equal (reverse calls)
+                           '((("hash-object" "--stdin-paths") . "\"a\"\n\"b\\nc\"\n")
+                             (("hash-object" "--stdin" "--no-filters") . "target")))))
+        (when (file-exists-p input) (delete-file input))))))
+
 ;;;; The review file's root
 
 (defun diff-review-test--file-root (file root)
@@ -1208,6 +1241,33 @@ Only the first time when ONCE.  Returns the advice, to remove."
     (diff-review-test--at-a repo)
     (should (string-match-p "\\`[0-9a-f]\\{40\\}\\'" (diff-review--buffer-blob)))))
 
+(ert-deftest diff-review-test-buffer-blob-as-saved ()
+  "A latin-1 or CRLF file buffer's blob is git's blob of the file on disk."
+  (diff-review-test--with-repo
+    (let ((coding-system-for-write 'latin-1-unix))
+      (diff-review-test--write "a.txt" "café\nX\nc\nD\n"))
+    (let ((coding-system-for-write 'utf-8-dos))
+      (diff-review-test--write "src/b.txt" "b\nY\n"))
+    (diff-review-test--at-a repo "café\nX\nc\nD\n")
+    (let ((review (diff-review--review-buffer)))
+      (dolist (path '("a.txt" "src/b.txt"))
+        (with-current-buffer (let ((coding-system-for-read
+                                    (and (equal path "a.txt") 'latin-1)))
+                               (find-file-noselect (expand-file-name path repo)))
+          (setq diff-review--review review
+                diff-review--file-path path
+                diff-review--blob nil)
+          (should (equal (diff-review--buffer-blob)
+                         (diff-review--git-at repo "hash-object" path))))))))
+
+(ert-deftest diff-review-test-hash-error-says-why ()
+  "A hash that fails says what git said, though stderr stays out of hashes."
+  (diff-review-test--with-repo
+    (let ((diff-review--root repo)
+          (diff-review--tip nil))
+      (should (string-match-p "no-such"
+                              (cadr (should-error (diff-review--hashes '("no-such")))))))))
+
 (ert-deftest diff-review-test-only-the-thread-at-point-is-open ()
   "A thread draws open while point is on its lines or just under, else as one line."
   (diff-review-test--with-repo
@@ -1538,6 +1598,37 @@ It is kept in the file; a nested path in the tree still joins the review."
             (should-not (diff-review-test--in-objects-p repo secret)))
         (delete-directory outside t)))))
 
+(ert-deftest diff-review-test-symlink-hashed-as-git-does ()
+  "A changed symlink's hash is git's blob of the link, not of what it points at."
+  (diff-review-test--with-repo
+    (let ((outside (make-temp-file "diff-review-outside" nil nil "SECRET\n")))
+      (unwind-protect
+          (progn
+            (make-symbolic-link outside (expand-file-name "key" repo))
+            (make-symbolic-link "tärget" (expand-file-name "dangling" repo))
+            (diff-review-test--git "add" "key" "dangling")
+            (diff-review-test--open repo)
+            (should (equal (plist-get (aref diff-review--files (diff-review--file-index "key"))
+                                      :hash)
+                           (diff-review--git "rev-parse" ":key")))
+            ;; Its name's bytes as the file system has them, whatever processes speak.
+            (let ((default-process-coding-system '(latin-1-unix . latin-1-unix)))
+              (should (equal (diff-review--hashes '("dangling"))
+                             (list (diff-review--git "rev-parse" ":dangling"))))))
+        (delete-file outside)))))
+
+(ert-deftest diff-review-test-newline-in-a-file-name ()
+  "A changed file whose name holds a newline is in the review, hashed right."
+  (diff-review-test--with-repo
+    (diff-review-test--write "a\nb.txt" "x\n")
+    (diff-review-test--git "add" "a\nb.txt")
+    (delete-other-windows)
+    (diff-review-test--open repo)
+    (let ((i (diff-review--file-index "a\nb.txt")))
+      (should i)
+      (should (equal (plist-get (aref diff-review--files i) :hash)
+                     (diff-review--git "rev-parse" ":a\nb.txt"))))))
+
 (ert-deftest diff-review-test-symlink-in-tree-visited-by-truename ()
   "A symlink to a file in the tree, visited by its truename, takes comments."
   (diff-review-test--with-repo
@@ -1586,7 +1677,30 @@ It is kept in the file; a nested path in the tree still joins the review."
                   (insert-file-contents (expand-file-name "review.json" repo))
                   (buffer-string))))
       (should (string-match-p "\"severity\": \"nit\"" text))
-      (should (string-match-p "\"resolved\": null" text)))))
+      (should (string-match-p "\"resolved\": false" text)))))
+
+(ert-deftest diff-review-test-agent-false-kept ()
+  "False stays false through a write, and a thread resolved false is open."
+  (diff-review-test--with-repo
+    (diff-review-test--write
+     "review.json"
+     (concat "{\"format\": \"diff-review/1\", \"base\": \"main\", \"comments\": ["
+             "{\"id\": \"x1\", \"path\": \"a.txt\", \"lines\": [4, 4], \"author\": \"agent\", "
+             "\"body\": \"hm\", \"resolved\": false, \"meta\": {\"blocking\": false}}]}"))
+    (diff-review-test--at-a repo)
+    (with-current-buffer diff-review--review
+      (should (string-match-p "1 comment, 1 open" (buffer-string))))
+    (diff-review--in-review (diff-review--set-viewed (diff-review--file) t))
+    (let ((text (with-temp-buffer
+                  (insert-file-contents (expand-file-name "review.json" repo))
+                  (buffer-string))))
+      (should (string-match-p "\"blocking\": false" text))
+      (should-not (string-match-p "null" text)))
+    (goto-char (point-min))
+    (forward-line 3)
+    (diff-review-toggle-resolved)
+    (should (eq (gethash "resolved" (aref (gethash "comments" (diff-review-test--review-json repo)) 0))
+                t))))
 
 (ert-deftest diff-review-test-overview-lists-the-threads ()
   "The overview lists every thread, RET reaching its lines, in or outside the diff."
@@ -2054,7 +2168,8 @@ Loaded again, the package leaves one entry, its own."
 
 (ert-deftest diff-review-test-review-directory-move-adds-root ()
   "A review under the git directory that names no root gets one when moved.
-Its open buffer follows it, with no question whether to reread."
+A null root names none.  Its open buffer follows it, with no question
+whether to reread."
   (diff-review-test--with-repo
     (let* ((wt (diff-review-test--worktree repo "wt" "-b" "feature"))
            (old (expand-file-name ".git/review/feature.json" repo))
@@ -2065,7 +2180,7 @@ Its open buffer follows it, with no question whether to reread."
       (make-directory (file-name-directory old) t)
       (with-temp-file old
         (insert (json-serialize `((format . ,diff-review-format) (base . "main")
-                                  (head . "feature")))))
+                                  (head . "feature") (root . :null)))))
       (let ((diff-review-directory nil) (default-directory wt)) (diff-review-branch "feature"))
       (let ((buffer (current-buffer)))
         (cl-letf (((symbol-function 'y-or-n-p) (lambda (prompt) (string-prefix-p "Move" prompt)))
