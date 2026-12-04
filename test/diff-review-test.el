@@ -2829,7 +2829,9 @@ Once fixed, the next reread takes it again."
 (ert-deftest diff-review-test-reload ()
   "A reload brings in new faces, keys and defaults, and keeps what the user set."
   (require 'diff-review-dev)
-  (let ((map diff-review-mode-map)
+  (let* ((diff-review-dev-compile-directory (make-temp-file "diff-review-elc" t))
+         (load-path load-path)
+         (map diff-review-mode-map)
         (sidebar-map diff-review-sidebar-mode-map)
         (context diff-review-context)
         (width diff-review-sidebar-width))
@@ -2849,7 +2851,23 @@ Once fixed, the next reread takes it again."
           (should (eq (keymap-lookup map "n") #'diff-review-next-file))
           (should (eq (keymap-lookup sidebar-map "n") #'diff-review-next-file))
           (should (= diff-review-context 3))
-          (should (= diff-review-sidebar-width 50)))
+          (should (= diff-review-sidebar-width 50))
+          ;; Compiled, apart from the source, and used by a new Emacs while fresh.
+          (should (byte-code-function-p (symbol-function 'diff-review-next-file)))
+          (should (file-exists-p (expand-file-name "diff-review.elc"
+                                                   diff-review-dev-compile-directory)))
+          (should-not (file-exists-p (expand-file-name "diff-review.elc"
+                                                       diff-review-dev--source-directory)))
+          (should (diff-review-dev-use-compiled))
+          (should (equal (car load-path) diff-review-dev-compile-directory))
+          (set-file-times (expand-file-name "diff-review.elc" diff-review-dev-compile-directory)
+                          (time-subtract (file-attribute-modification-time
+                                          (file-attributes
+                                           (expand-file-name "diff-review.el"
+                                                             diff-review-dev--source-directory)))
+                                         1))         ; the source changed since
+          (should-not (diff-review-dev-use-compiled)))
+      (delete-directory diff-review-dev-compile-directory t)
       (setq diff-review-context context
             diff-review-sidebar-width width))))
 
