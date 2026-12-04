@@ -174,6 +174,13 @@ a folder named as the main worktree, the same from every worktree of it."
                  (directory :tag "Directory, relative to the main worktree's parent")
                  (function :tag "Function of the root")))
 
+;; Not a defcustom: functions on it come from code, as `diff-review-commit-mode''s.
+(defvar diff-review-after-write-functions nil
+  "Abnormal hook run with a review file's name after Emacs wrote it.
+Run with the file written whole and in place; the current buffer is not
+necessarily the review's, `find-buffer-visiting' finds that.  An error
+in a function is shown, never made the write's.")
+
 (defface diff-review-added '((t :extend t))
   "Face for added lines, over the syntax faces.
 Without a background of its own, the background of `diff-added' is used.")
@@ -786,9 +793,15 @@ nil nothing is written, and the return value is nil."
           (when (or (null unchanged) (funcall unchanged))
             (prog1 (file-attribute-modification-time (file-attributes temp))
               (rename-file temp file t)
-              (setq temp nil))))
+              (setq temp nil)
+              (diff-review--written file))))
       (when temp
         (delete-file temp)))))
+
+(defun diff-review--written (file)
+  "Run `diff-review-after-write-functions' on FILE, Emacs having written it."
+  (with-demoted-errors "diff-review-after-write-functions: %S"
+    (run-hook-with-args 'diff-review-after-write-functions file)))
 
 ;;;; Viewed marks
 
@@ -1606,7 +1619,8 @@ dedicated one."
 (defun diff-review--close ()
   "End the review being killed, as `diff-review--end' does.
 Windows showing the review go back to what they showed before it."
-  (diff-review--leave (current-buffer) #'diff-review--end))
+  ;; Kept current: the global `kill-buffer-hook' functions run after this.
+  (save-current-buffer (diff-review--leave (current-buffer) #'diff-review--end)))
 
 (defun diff-review--end ()
   "End the review in the current buffer: its files' decorations and its sidebar.
@@ -2950,7 +2964,8 @@ Out of the git directory, a file without a root would be refused."
         (buffer (find-buffer-visiting old)))
     ;; Null, or false, names no root either.
     (if (not (and (hash-table-p data) (not (stringp (gethash "root" data)))))
-        (rename-file old file)
+        (progn (rename-file old file)
+               (diff-review--written file))
       (puthash "root" root data)
       ;; The new file whole before the old goes: never a rootless one there.
       (with-temp-buffer

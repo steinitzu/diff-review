@@ -79,6 +79,32 @@ business with.
 `(diff-review-file-for ROOT BRANCH)` returns the path from Lisp; an agent
 without Emacs builds the same path from the layout above.
 
+### Committing reviews
+
+When `diff-review-directory` is inside a git repository, a notes repository
+say, `diff-review-commit-mode` commits every review file Emacs writes there:
+
+```elisp
+(diff-review-commit-mode)
+```
+
+Each review file gets a commit of its own, `diff-review-commit-delay` seconds
+(30) after its last write, or when its review is killed or Emacs exits. The
+message is a snapshot of the review, from `diff-review-commit-message`:
+
+```
+review(backend): feat/traces, 12/75 viewed, 3 comments (1 open), approved
+```
+
+`%r` the repository, `%b` the branch or head, `%v`/`%n` the files viewed and
+all of them, `%c` the comments, `%o` the open ones, `%V` `, ` and the verdict;
+or a function of the review file. Only the review file goes in the commit:
+whatever else is staged or modified stays as it was. Git runs in the
+background with the repository's hooks and signing, and a repository busy
+with a merge, a rebase or another commit is tried again after the delay.
+Nothing is pushed. Reviews under a `.git/review/` are never committed, nor
+files agents write. Git's output is kept in `*diff-review-commit*`.
+
 The base is `diff-review-default-base`: by default what `origin/HEAD` points
 at, else the first of `init.defaultBranch`, `main` and `master` that exists.
 The file records the base it got, so changing the setting leaves existing
