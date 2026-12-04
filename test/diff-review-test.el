@@ -142,6 +142,100 @@ The repository has two commits and a dirty worktree touching two files."
     (cl-letf (((symbol-function 'process-file) (lambda (&rest _) 128)))
       (should-not (diff-review--toplevel (concat prefix "/outside/"))))))
 
+;;;; The review file's root
+
+(defun diff-review-test--file-root (file root)
+  "`diff-review--file-root' of ROOT from a review at FILE."
+  (with-temp-buffer
+    (setq buffer-file-name file)
+    (unwind-protect (diff-review--file-root root)
+      (setq buffer-file-name nil))))
+
+(ert-deftest diff-review-test-root-on-another-host ()
+  "A root naming a TRAMP host is refused, unechoed, with only name operations."
+  (let* ((dir (file-name-as-directory (make-temp-file "diff-review-test" t)))
+         (file (expand-file-name "data.json" dir))
+         (seen nil)
+         (spy (lambda (orig op &rest args)
+                (when (and (not (memq op '(expand-file-name file-name-directory
+                                           file-name-as-directory file-name-nondirectory
+                                           directory-file-name file-remote-p
+                                           substitute-in-file-name
+                                           file-name-case-insensitive-p)))
+                           (stringp (car args)) (string-match-p "evil" (car args)))
+                  (push op seen)
+                  (signal 'file-error (list "Connected")))
+                (apply orig op args))))
+    (advice-add 'tramp-file-name-handler :around spy)
+    (unwind-protect
+        (dolist (root (list "/ssh:attacker@evil.example:/srv/r/" "/sudo::/srv/evil/"
+                            (concat "a/" (mapconcat (lambda (_) "../") (split-string dir "/" t) "")
+                                    "../ssh:evil.example:/srv/r/")))
+          (with-temp-file file
+            (insert (format "{\"format\": \"diff-review/1\", \"root\": %S, \"base\": \"main\"}"
+                            root)))
+          (let ((err (should-error (diff-review-test--file-root file root)
+                                   :type 'user-error)))
+            (should-not (string-match-p "evil" (error-message-string err))))
+          (ignore-errors (kill-buffer (find-file-noselect file)))   ; the whole open
+          (should-not seen))
+      (advice-remove 'tramp-file-name-handler spy)
+      (delete-directory dir t))))
+
+(ert-deftest diff-review-test-root-not-a-string ()
+  "A root that is not a string is refused."
+  (should-error (diff-review-test--file-root (expand-file-name "r.json" temporary-file-directory) 42)
+                :type 'user-error))
+
+(ert-deftest diff-review-test-root-after-the-format ()
+  "A file of another format is refused for that, before its root is looked at."
+  (with-temp-buffer
+    (insert "{\"format\": \"diff-review/2\", \"root\": \"/ssh:evil.example:/r/\"}")
+    (cl-letf (((symbol-function 'diff-review--file-root)
+               (lambda (&rest _) (error "Root looked at"))))
+      (should (string-match-p "format" (error-message-string
+                                        (should-error (diff-review--read) :type 'user-error)))))))
+
+(ert-deftest diff-review-test-root-not-a-toplevel ()
+  "A folder in the repository, or its git directory, gives way to the file's repository."
+  (diff-review-test--with-repo
+    (let ((file (expand-file-name "review.json" repo)))
+      (dolist (root (list (expand-file-name "src/" repo) (expand-file-name ".git/" repo)
+                          (expand-file-name "gone/" repo)))
+        (should-not (diff-review-test--file-root file root)))
+      (diff-review-test--write file (format "{\"format\": \"diff-review/1\", \"root\": %S}"
+                                            (expand-file-name "src/" repo)))
+      (with-current-buffer (find-file-noselect file)
+        (should (diff-review-test--same-file-p diff-review--root repo))))))
+
+(ert-deftest diff-review-test-root-a-toplevel ()
+  "A local worktree's root is the review's root, even from a file outside it."
+  (diff-review-test--with-repo
+    (let ((wt (diff-review-test--worktree repo "wt" "-b" "feature")))
+      (should (equal (diff-review-test--file-root (expand-file-name "review.json" repo) wt)
+                     wt))
+      (should (equal (diff-review-test--file-root (expand-file-name "r.json" temporary-file-directory)
+                                                  (directory-file-name wt))
+                     wt)))))
+
+(ert-deftest diff-review-test-root-on-the-file-host ()
+  "A remote review may name a root on its own host, and no other."
+  (diff-review-test--with-remote-paths
+    (let ((file (concat prefix "/work/repo/.git/review/x.json"))
+          (root (concat prefix "/work/repo/")))
+      (cl-letf (((symbol-function 'file-directory-p)
+                 (lambda (dir) (should (equal dir root)) t))
+                ((symbol-function 'process-file)
+                 (lambda (_program _input _output _display &rest args)
+                   (should (equal default-directory root))
+                   (should (equal args '("rev-parse" "--is-inside-work-tree" "--show-cdup")))
+                   (insert "true\n\n")
+                   0)))
+        (should (equal (diff-review-test--file-root file root) root))
+        (should (equal (diff-review-test--file-root file "/work/repo") root))
+        (dolist (other '("/ssh:other.test:/work/repo/" "../../../../../ssh:other.test:/r/"))
+          (should-error (diff-review-test--file-root file other) :type 'user-error))))))
+
 (defun diff-review-test--open (repo &optional name base head)
   "Visit review NAME in REPO in the selected window, and settle the sidebar."
   (diff-review-find-file (expand-file-name (or name "review.json") repo) repo

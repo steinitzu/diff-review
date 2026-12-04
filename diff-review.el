@@ -43,7 +43,7 @@
 ;; follows the branch through its commits.
 ;;
 ;;   {"format": "diff-review/1",
-;;    "root": "/path/to/worktree/",   optional: the file's repository
+;;    "root": "/path/to/worktree/",   optional: the file's repository; on its host
 ;;    "base": "main",                  optional: `diff-review-default-base'
 ;;    "head": "abc1234",               optional: the worktree
 ;;    "viewed": {"src/a.ts": "<blob hash>"},
@@ -509,21 +509,42 @@ As (PATH . HASH); a path git has not is left to the overview's list."
 
 ;;;; The file
 
+(defun diff-review--file-root (root)
+  "ROOT, the review file's, as a directory when it is a repository's root.
+Nil when it is not, a removed worktree's say.  The file may be an agent's:
+a root on another host than the file is refused before anything touches
+it, as TRAMP would connect there.  On a remote file's host, an absolute
+root with no host is a path on that host, as Git would write it."
+  (when root
+    (let* ((dir (if buffer-file-name (file-name-directory buffer-file-name) default-directory))
+           (host (file-remote-p dir)))
+      (unless (stringp root) (user-error "Not a review file: its root is not a string"))
+      (when (and host (file-name-absolute-p root) (not (file-remote-p root)))
+        (setq root (concat host root)))
+      ;; Names only, no handler, until the host is known: "a/../../ssh:x:/" is one.
+      (setq root (let ((file-name-handler-alist nil))
+                   (file-name-as-directory (expand-file-name root dir))))
+      (unless (equal (file-remote-p root) host)
+        (user-error "Not a review file: its root is not on this file's host"))
+      (and (file-directory-p root)
+           ;; No way up from the top of a work tree; a folder in it, or .git, is not.
+           (equal (let ((default-directory root))
+                    (diff-review--git-maybe "rev-parse" "--is-inside-work-tree" "--show-cdup"))
+                  "true")
+           root))))
+
 (defun diff-review--read ()
   "Parse the review file in the current buffer into the buffer's state."
-  (let* ((data (condition-case err
-                   (json-parse-string (buffer-string) :null-object nil :false-object nil)
-                 (error (user-error "Not a review file: %s" (error-message-string err)))))
-         (root (gethash "root" data))
-         (file-root (and buffer-file-name
-                         (diff-review--toplevel (file-name-directory buffer-file-name)))))
+  (let ((data (condition-case err
+                  (json-parse-string (buffer-string) :null-object nil :false-object nil)
+                (error (user-error "Not a review file: %s" (error-message-string err))))))
     (unless (equal (gethash "format" data) diff-review-format)
       (user-error "Not a review file: format is %S" (gethash "format" data)))
     ;; A root that is gone, a removed worktree's, gives way to the main one.
     (setq diff-review--root
-          (cond ((and root (file-directory-p (expand-file-name root)))
-                 (file-name-as-directory (expand-file-name root)))
-                (file-root)
+          (cond ((diff-review--file-root (gethash "root" data)))
+                ((and buffer-file-name
+                      (diff-review--toplevel (file-name-directory buffer-file-name))))
                 ((and buffer-file-name
                       (diff-review--main-worktree (file-name-directory buffer-file-name))))
                 (t (user-error "The review names no root that exists and is not in a repository"))))
