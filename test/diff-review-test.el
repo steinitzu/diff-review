@@ -1020,6 +1020,136 @@ the hunks keep their overlays, removed lines and moves."
                                  diff-review-mode-map 'normal nil t))))
                  '(nil nil))))
 
+;;;; Writing the file
+
+(ert-deftest diff-review-test-write-keeps-a-later-agent-write ()
+  "An agent write right after Emacs's is read before Emacs writes again."
+  (diff-review-test--with-repo
+    (diff-review-test--at-a repo)
+    (let* ((file (expand-file-name "review.json" repo))
+           (fired nil)
+           (agent (lambda (&rest _)
+                    (unless fired
+                      (setq fired t)
+                      (sleep-for 0.02)  ; past the file system's clock tick
+                      (let ((data (diff-review-test--review-json repo))
+                            (new (make-temp-file "agent")))
+                        (puthash "agent" "AGENT" data)
+                        (with-temp-file new (insert (json-serialize data)))
+                        (call-process "mv" nil nil nil new file))))))
+      ;; With the file in place, before its modtime is recorded.
+      (advice-add 'set-visited-file-modtime :before agent)
+      (unwind-protect
+          (diff-review--in-review (diff-review--set-viewed (diff-review--file) t))
+        (advice-remove 'set-visited-file-modtime agent))
+      (should fired)
+      (diff-review--in-review (diff-review--set-viewed (diff-review--file) nil))
+      (should (equal (gethash "agent" (diff-review-test--review-json repo)) "AGENT")))))
+
+;; The check right before the rename narrows the window to that rename;
+;; an agent write in between, same-tick, is still possible.
+(defun diff-review-test--agent-writes (repo once)
+  "Advise the step before the rename to write REPO's review as an agent does.
+Only the first time when ONCE.  Returns the advice, to remove."
+  (let* ((fired nil)
+         (agent (lambda (&rest _)
+                  (unless (and once fired)
+                    (setq fired t)
+                    (sleep-for 0.02)  ; past the file system's clock tick
+                    (let ((data (diff-review-test--review-json repo))
+                          (new (make-temp-file "agent")))
+                      (puthash "agent" "AGENT" data)
+                      (with-temp-file new (insert (json-serialize data)))
+                      (call-process "mv" nil nil nil new (expand-file-name "review.json" repo)))))))
+    ;; The temp file written, before it is renamed over the review.
+    (advice-add 'set-file-modes :after agent)
+    agent))
+
+(ert-deftest diff-review-test-write-redoes-over-an-agent-write-under-way ()
+  "An agent write while Emacs writes is kept: Emacs rereads, changes it and writes."
+  (diff-review-test--with-repo
+    (diff-review-test--at-a repo)
+    (let ((agent (diff-review-test--agent-writes repo t)))
+      (unwind-protect
+          (diff-review--in-review
+            (diff-review--add-comment nil nil nil "MINE"))
+        (advice-remove 'set-file-modes agent))
+      (let ((data (diff-review-test--review-json repo)))
+        (should (equal (gethash "agent" data) "AGENT"))
+        (should (equal (mapcar (lambda (c) (gethash "body" c)) (gethash "comments" data))
+                       '("MINE"))))
+      (should (equal (directory-files repo nil "\\.tmp\\'") nil))
+      (diff-review--in-review
+        (should (equal (gethash "agent" diff-review--data) "AGENT"))
+        (should (= (length diff-review--comments) 1))
+        (should (verify-visited-file-modtime))))))
+
+(ert-deftest diff-review-test-write-gives-up-under-agent-writes ()
+  "Emacs writes nothing over an agent writing all along, and says so."
+  (diff-review-test--with-repo
+    (diff-review-test--at-a repo)
+    (let ((agent (diff-review-test--agent-writes repo nil)))
+      (unwind-protect
+          (should-error
+           (diff-review--in-review (diff-review--set-viewed (diff-review--file) t))
+           :type 'user-error)
+        (advice-remove 'set-file-modes agent))
+      (let ((data (diff-review-test--review-json repo)))
+        (should (equal (gethash "agent" data) "AGENT"))
+        (should (zerop (hash-table-count (or (gethash "viewed" data) (make-hash-table))))))
+      (should (equal (directory-files repo nil "\\.tmp\\'") nil))
+      (diff-review--in-review
+        (should (equal (gethash "agent" diff-review--data) "AGENT"))
+        (should (zerop (hash-table-count diff-review--viewed)))
+        (should (verify-visited-file-modtime))
+        (diff-review--set-viewed (diff-review--file) t))
+      (should (= (hash-table-count (gethash "viewed" (diff-review-test--review-json repo)))
+                 1)))))
+
+(ert-deftest diff-review-test-write-is-never-seen-half-done ()
+  "While Emacs writes, the file is the old one, whole; then a new file replaces it."
+  (diff-review-test--with-repo
+    (diff-review-test--at-a repo)
+    (let* ((file (expand-file-name "review.json" repo))
+           (read (lambda () (with-temp-buffer
+                              (insert-file-contents file)
+                              (buffer-string))))
+           (before (funcall read))
+           (inode (file-attribute-inode-number (file-attributes file)))
+           (seen nil)
+           (reader (lambda (&rest _)
+                     (push (equal (funcall read) before) seen))))
+      (advice-add 'write-region :after reader)
+      (unwind-protect
+          (diff-review--in-review (diff-review--set-viewed (diff-review--file) t))
+        (advice-remove 'write-region reader))
+      (should (equal seen '(t)))
+      (should-not (equal (file-attribute-inode-number (file-attributes file)) inode))
+      (should (= (hash-table-count
+                  (gethash "viewed" (diff-review-test--review-json repo)))
+                 1))
+      (should (equal (directory-files repo nil "\\.tmp\\'") nil)))))
+
+(ert-deftest diff-review-test-write-keeps-modes-and-its-modtime ()
+  "A write keeps the file's permissions, and the buffer knows the file it wrote."
+  (diff-review-test--with-repo
+    (diff-review-test--at-a repo)
+    (let ((file (expand-file-name "review.json" repo)))
+      (set-file-modes file #o640)
+      (diff-review--in-review
+        (diff-review--set-viewed (diff-review--file) t)
+        (should (equal (visited-file-modtime)
+                       (file-attribute-modification-time (file-attributes file))))
+        (should (verify-visited-file-modtime)))
+      (should (= (file-modes file) #o640)))))
+
+(ert-deftest diff-review-test-new-review-has-default-modes ()
+  "A new review file gets the modes any new file would, not a temp file's."
+  (diff-review-test--with-repo
+    (with-file-modes #o755
+      (diff-review-find-file (expand-file-name "review.json" repo)))
+    (should (= (file-modes (expand-file-name "review.json" repo)) #o644))))
+
 ;;;; Comments
 
 (defun diff-review-test--review-json (repo)

@@ -285,7 +285,9 @@ jq --arg blob "$(git rev-parse feature:src/a.ts)" --arg at "$(date -Iseconds)" \
   "$f" > "$f.new" && mv "$f.new" "$f"
 ```
 
-To reply, push to the thread's `replies`; to mark it fixed, set `resolved`.
+Writing `$f.new` and renaming it over `$f` lets Emacs, or another agent,
+read the old file or the new one, never half of one; diff-review writes
+the same way. To reply, push to the thread's `replies`; to mark it fixed, set `resolved`.
 To give a verdict, and to read the turn:
 
 ```sh

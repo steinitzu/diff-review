@@ -675,22 +675,59 @@ On an error there is none, so nothing stale is written over the file."
       (setq diff-review--ignored (vconcat (nreverse ignored))
             diff-review--comments (vconcat (nreverse kept))))))
 
+(define-error 'diff-review-changed
+  "The review file changed as it was written: reread, nothing written; try again"
+  'user-error)
+
 (defun diff-review--write ()
   "Write the buffer's state to its file, leaving the buffer unmodified.
 Returns t, as `write-contents-functions' expects.  A file that failed to
-read has no state: nil then, and the buffer's text is saved as it is."
+read has no state: nil then, and the buffer's text is saved as it is.
+A file someone wrote since it was read is reread, not written over:
+`diff-review-changed' then."
   (when diff-review--data
-    (let ((file buffer-file-name)
-          ;; Parsed null and false are nil: written back as null, not as {}.
-          (json (json-serialize diff-review--data :null-object nil)))   ; here: no data in the temp buffer
-      (with-temp-buffer
-        (insert json)
-        (json-pretty-print-buffer)
-        (insert "\n")
-        (write-region (point-min) (point-max) file nil 'quiet)))
-    (set-visited-file-modtime)
+    (let* ((file buffer-file-name)
+           (buffer (current-buffer))
+           ;; Parsed null and false are nil: written back as null, not as {}.
+           (json (json-serialize diff-review--data :null-object nil)) ; here: no data in the temp buffer
+           (modtime (with-temp-buffer
+                      (insert json)
+                      (json-pretty-print-buffer)
+                      (insert "\n")
+                      ;; Not over a file someone wrote since this buffer read it.
+                      (diff-review--write-whole
+                       file (lambda () (verify-visited-file-modtime buffer))))))
+      (unless modtime
+        (diff-review--revert)
+        (signal 'diff-review-changed nil))
+      ;; The time of the file written, not of whatever is at FILE by now:
+      ;; another writer's file read as ours would be overwritten unseen.
+      (set-visited-file-modtime modtime))
     (set-buffer-modified-p nil)
     t))
+
+(defun diff-review--write-whole (file &optional unchanged)
+  "Write the current buffer to FILE whole; return the written file's modtime.
+The text goes to a file beside FILE, renamed over it: a reader, an agent
+too, sees the old file or the new one, never part of one.  A FILE that is
+a symbolic link is replaced by the file, not written through: a review
+folder an agent writes to cannot point Emacs's writes elsewhere.
+UNCHANGED, when given, is called just before the rename; when it returns
+nil nothing is written, and the return value is nil."
+  (let ((temp (make-temp-file (expand-file-name
+                               (concat "." (file-name-nondirectory file) "-")
+                               (file-name-directory file))
+                              nil ".tmp")))
+    (unwind-protect
+        (progn
+          (write-region nil nil temp nil 'quiet)
+          (set-file-modes temp (or (file-modes file) (logand (default-file-modes) #o666)))
+          (when (or (null unchanged) (funcall unchanged))
+            (prog1 (file-attribute-modification-time (file-attributes temp))
+              (rename-file temp file t)
+              (setq temp nil))))
+      (when temp
+        (delete-file temp)))))
 
 ;;;; Viewed marks
 
@@ -706,13 +743,27 @@ The review buffer must be current."
   (unless diff-review--data
     (user-error "The review file did not read: fix it, then revert")))
 
+(defun diff-review--change (fn)
+  "Call FN to change the state, then write it.
+Someone else's write since the last read is taken first, so an agent
+appending beside Emacs loses nothing; one landing as this writes is
+taken too, and FN called again.  The review buffer must be current."
+  (let ((tries 3))
+    (while (condition-case err
+               (progn (diff-review--take-theirs)
+                      (funcall fn)
+                      (diff-review--write)
+                      nil)
+             (diff-review-changed
+              (or (> (cl-decf tries) 0) (signal (car err) (cdr err))))))))
+
 (defun diff-review--set-viewed (file flag)
   "Mark FILE viewed at its current contents when FLAG, else unmark it, and write."
-  (diff-review--take-theirs)
-  (if flag
-      (puthash (plist-get file :path) (plist-get file :hash) diff-review--viewed)
-    (remhash (plist-get file :path) diff-review--viewed))
-  (diff-review--write))
+  (diff-review--change
+   (lambda ()
+     (if flag
+         (puthash (plist-get file :path) (plist-get file :hash) diff-review--viewed)
+       (remhash (plist-get file :path) diff-review--viewed)))))
 
 ;;;; Comments
 
@@ -766,12 +817,11 @@ The review buffer must be current."
 
 (defun diff-review--modify-comments (fn)
   "Call FN to change the comments, then write and redraw.
-Someone else's write since the last read is taken first, so an agent
-appending beside Emacs loses nothing.  The review buffer must be current."
-  (diff-review--take-theirs)
-  (funcall fn)
-  (puthash "comments" (vconcat diff-review--comments diff-review--ignored) diff-review--data)
-  (diff-review--write)
+The review buffer must be current."
+  (diff-review--change
+   (lambda ()
+     (funcall fn)
+     (puthash "comments" (vconcat diff-review--comments diff-review--ignored) diff-review--data)))
   (unless (seq-every-p (lambda (c) (or (null (gethash "path" c))   ; a file new to the review
                                        (diff-review--file-index (gethash "path" c))))
                        diff-review--comments)
@@ -832,15 +882,15 @@ The review buffer must be current."
 The review buffer must be current."
   (let ((tip (or diff-review--tip
                  (user-error "A verdict is on a commit: this review is of the worktree"))))
-    (diff-review--take-theirs)
-    ;; The same table: keys this does not know stay, as everywhere in the file.
-    (let ((verdict (or (diff-review--verdict) (make-hash-table :test #'equal))))
-      (puthash "state" state verdict)
-      (puthash "head" tip verdict)
-      (puthash "by" (diff-review--author) verdict)
-      (puthash "at" (format-time-string "%FT%T%:z") verdict)
-      (puthash "verdict" verdict diff-review--data))
-    (diff-review--write)
+    (diff-review--change
+     (lambda ()
+       ;; The same table: keys this does not know stay, as everywhere in the file.
+       (let ((verdict (or (diff-review--verdict) (make-hash-table :test #'equal))))
+         (puthash "state" state verdict)
+         (puthash "head" tip verdict)
+         (puthash "by" (diff-review--author) verdict)
+         (puthash "at" (format-time-string "%FT%T%:z") verdict)
+         (puthash "verdict" verdict diff-review--data))))
     (diff-review--render-all)))
 
 (defun diff-review--hunk-field (n)
@@ -2641,7 +2691,7 @@ caller's choice."
                    (file-name-as-directory (expand-file-name root))
                  (diff-review--toplevel (file-name-directory (expand-file-name file))))))
       (setq base (or base (and top (diff-review--default-base top)))))
-    (with-temp-file file
+    (with-temp-buffer
       (insert (json-serialize
                `((format . ,diff-review-format)
                  ,@(and root `((root . ,(file-name-as-directory (expand-file-name root)))))
@@ -2649,7 +2699,8 @@ caller's choice."
                  ,@(and head `((head . ,head)))
                  (viewed . ,(make-hash-table)))))
       (json-pretty-print-buffer)
-      (insert "\n")))
+      (insert "\n")
+      (diff-review--write-whole (expand-file-name file))))
   (let ((diff-review--anywhere (file-truename file)))
     (find-file file)
     ;; Visited before, where reviews are not filed: the name picked the mode.
@@ -2699,7 +2750,7 @@ Out of the git directory, a file without a root would be refused."
         (insert (json-serialize data))
         (json-pretty-print-buffer)
         (insert "\n")
-        (write-region nil nil file nil 'silent))
+        (diff-review--write-whole file))
       (delete-file old))
     (when buffer
       (with-current-buffer buffer
