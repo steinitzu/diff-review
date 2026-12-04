@@ -235,6 +235,9 @@ Without a background of its own, it takes `diff-review-comment's.")
 (defvar-local diff-review--sidebar-width nil "The width of this review's sidebar, in columns.")
 (defvar-local diff-review--inline-removed nil "Whether this review shows removed lines inline.")
 (defvar-local diff-review--threads-open nil "Whether this review draws every thread open.")
+(defvar-local diff-review--stale nil "Whether the overview skipped a redraw while hidden.")
+(defvar-local diff-review--passed nil
+  "The window a walk passed over files from, until the file it is at shows.")
 
 ;; In a file buffer or the sidebar.
 (defvar-local diff-review--review nil "The review buffer this buffer belongs to.")
@@ -1228,16 +1231,28 @@ in a section of its own."
       (diff-review--insert-files)
       (diff-review--insert-comments))
     (set-buffer-modified-p nil)
+    (setq diff-review--stale nil)
     (diff-review--goto-current)))
 
 (defun diff-review--render-all ()
   "Redraw the overview and the sidebar.  The review buffer must be current.
 A file that did not read keeps its text in the buffer."
   (when diff-review--data
-    (diff-review--render)
+    ;; Walking the files hides the overview; it is drawn once shown again,
+    ;; by `diff-review--catch-up'.  The first rendering replaces the JSON.
+    (if (or (get-buffer-window nil t) (not magit-root-section))
+        (diff-review--render)
+      (setq diff-review--stale t))
     (when (buffer-live-p diff-review--sidebar)
       (with-current-buffer diff-review--sidebar (diff-review-sidebar--render)))
     (force-mode-line-update t)))
+
+(defun diff-review--catch-up (window)
+  "Draw the overview WINDOW has come to show, if it skipped a redraw.
+On the review buffer's `window-buffer-change-functions'."
+  (with-current-buffer (window-buffer window)
+    (when diff-review--stale
+      (diff-review--render))))
 
 (defun diff-review--file-buffers ()
   "The buffers showing this review's files.  The review buffer must be current."
@@ -1324,13 +1339,63 @@ A comment on the review as a whole is drawn here, so it folds too."
   (mouse-set-point event)
   (diff-review-open-at-point))
 
+(defun diff-review--walk (i)
+  "Show file I, as `diff-review--open' does, unless more keys are pending.
+Then I only becomes the current file, and the file the walk stops at
+shows once the keys run out: a held key steps through the files without
+opening each.  Not from the overview, whose window the file takes: the
+keys after go to the file.  The review buffer must be current."
+  (if (or (not (input-pending-p))
+          (eq (window-buffer) (current-buffer)))
+      (diff-review--open i)
+    (unless (< -1 i (length diff-review--files))
+      (user-error "The review has no files"))
+    (setq diff-review--index i)
+    (setq diff-review--stale t)         ; its current file's line is out of date
+    (diff-review--goto-current)
+    (when (buffer-live-p diff-review--sidebar)
+      (with-current-buffer diff-review--sidebar (diff-review-sidebar--render)))
+    (unless diff-review--passed
+      ;; After each command, as Emacs can go idle with keys it has not read
+      ;; yet; idle too, for keys pending that run no command.
+      (add-hook 'post-command-hook #'diff-review--stop-walks)
+      (run-with-idle-timer 0 nil #'diff-review--stop-walks))
+    (setq diff-review--passed (selected-window))))
+
+(defun diff-review--stop-walks ()
+  "Show the files that walks passed over files to, once no keys are pending."
+  (unless (input-pending-p)
+    (remove-hook 'post-command-hook #'diff-review--stop-walks)
+    (dolist (review (buffer-list))
+      (when (buffer-local-value 'diff-review--passed review)
+        (diff-review--stop-walk review)))))
+
+(defun diff-review--stop-walk (review)
+  "Show the file the walk in REVIEW passed over files to, from where it walked.
+When that window shows the review no more, the lists are drawn instead.
+Whichever window is selected stays so."
+  (when (buffer-live-p review)
+    (with-current-buffer review
+      (when-let* ((window diff-review--passed))
+        (if (not (and (window-live-p window)
+                      (eq (with-current-buffer (window-buffer window)
+                            (diff-review--review-buffer))
+                          review)))
+            (progn (setq diff-review--passed nil)
+                   (diff-review--render-all))
+          ;; The window walked from keeps the focus, as it does in a walk:
+          ;; a sidebar or a file's window, never the overview's.
+          (save-selected-window
+            (select-window window)
+            (diff-review--in-review (diff-review--open diff-review--index))))))))
+
 (defun diff-review-next-file ()
   "Show the next file.
 From the sidebar, the sidebar keeps the focus."
   (interactive)
   (diff-review--keeping-sidebar
     (diff-review--in-review
-      (diff-review--open (if diff-review--index
+      (diff-review--walk (if diff-review--index
                              (min (1- (length diff-review--files)) (1+ diff-review--index))
                            0)))))
 
@@ -1340,7 +1405,7 @@ From the sidebar, the sidebar keeps the focus."
   (interactive)
   (diff-review--keeping-sidebar
     (diff-review--in-review
-      (diff-review--open (if diff-review--index (max 0 (1- diff-review--index)) 0)))))
+      (diff-review--walk (if diff-review--index (max 0 (1- diff-review--index)) 0)))))
 
 (defun diff-review-next-unviewed ()
   "Show the next file that is not viewed, wrapping around.
@@ -1354,7 +1419,7 @@ From the sidebar, the sidebar keeps the focus."
                          for j = (mod (+ from k) n)
                          unless (diff-review--viewed-p (diff-review--file j))
                          return j)))
-        (if i (diff-review--open i) (message "Every file is viewed"))))))
+        (if i (diff-review--walk i) (message "Every file is viewed"))))))
 
 (defun diff-review-toggle-viewed ()
   "Toggle the viewed mark of the file at point, or of the file shown."
@@ -1481,6 +1546,7 @@ and \\[diff-review-toggle-sidebar] shows or hides the sidebar.
   ;; Local: a commit on the branch is noticed when the overview is shown or selected.
   (add-hook 'window-selection-change-functions #'diff-review--check-tip nil t)
   (add-hook 'window-buffer-change-functions #'diff-review--check-tip nil t)
+  (add-hook 'window-buffer-change-functions #'diff-review--catch-up nil t)
   ;; Global, so they live only while there is a review: see `diff-review--close'.
   (add-hook 'window-buffer-change-functions #'diff-review--follow)
   (add-hook 'find-file-hook #'diff-review--protect)
@@ -2015,7 +2081,8 @@ review buffer must be current."
 Returns its buffer.  The review buffer must be current."
   (unless (< -1 i (length diff-review--files))
     (user-error "The review has no files"))
-  (setq diff-review--index i)
+  (setq diff-review--index i
+        diff-review--passed nil)
   (let* ((file (diff-review--file i))
          (path (plist-get file :path))
          (buffer (diff-review--file-buffer file)))
@@ -2024,8 +2091,9 @@ Returns its buffer.  The review buffer must be current."
                  (equal (buffer-local-value 'diff-review--file-path other) path))
         (diff-review--drop other)))
     (diff-review--enter buffer path)
-    (diff-review--render-all)
-    (diff-review--show-in-main buffer)
+    (let ((review (current-buffer)))
+      (diff-review--show-in-main buffer) ; first: an overview it hides is not drawn
+      (with-current-buffer review (diff-review--render-all)))
     (with-current-buffer buffer          ; the caller may be in the review buffer
       (goto-char (point-min))
       (when diff-review--hunks

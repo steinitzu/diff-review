@@ -287,6 +287,149 @@ The repository has two commits and a dirty worktree touching two files."
                                    (diff-review--review-buffer))))
          sidebar)))
 
+;;;; Walking the files
+
+(defun diff-review-test--overview-text ()
+  "The overview's text as a window coming to show it has it."
+  (save-window-excursion
+    (switch-to-buffer (diff-review--in-review (current-buffer)) nil t)
+    (diff-review--catch-up (selected-window))   ; the redisplay hook would
+    (buffer-string)))
+
+(defun diff-review-test--more-files ()
+  "Add c.txt, d.txt and e.txt to the worktree's changes."
+  (dolist (name '("c.txt" "d.txt" "e.txt"))
+    (diff-review-test--write name (concat name "\n")))
+  (diff-review-test--git "add" "c.txt" "d.txt" "e.txt"))
+
+(ert-deftest diff-review-test-hidden-overview-waits ()
+  "The overview is not redrawn while a file hides it, and is right once shown."
+  (diff-review-test--with-repo
+    (delete-other-windows)
+    (let* ((review (diff-review-test--open repo))
+           (main (selected-window))
+           (renders 0)
+           (render (symbol-function 'diff-review--render)))
+      (cl-letf (((symbol-function 'diff-review--render)
+                 (lambda () (cl-incf renders) (funcall render))))
+        (diff-review-next-file)
+        (diff-review-next-file)
+        (diff-review-toggle-viewed)
+        (should (= renders 0))
+        (should (buffer-local-value 'diff-review--stale review))
+        (should-not (string-search "1/2 viewed" (with-current-buffer review (buffer-string))))
+        (diff-review-overview)                ; back to the overview
+        (should (eq (window-buffer main) review))
+        (diff-review--catch-up main)          ; the redisplay hook would
+        (should (= renders 1))
+        (should-not (buffer-local-value 'diff-review--stale review))
+        (with-current-buffer review
+          (should (string-search "1/2 viewed" (buffer-string)))
+          (should (eql (diff-review--index-at-point) diff-review--index))
+          (should (eq (get-text-property (text-property-any (point) (line-end-position)
+                                                            'face 'bold)
+                                         'face)
+                      'bold)))
+        (diff-review--catch-up main)
+        (should (= renders 1))))))            ; drawn once, not on every showing
+
+(defun diff-review-test--walk-from (repo from)
+  "Open REPO's review with five files, to walk from FROM, sidebar or file.
+Returns (MAIN SIDEBAR START), START the window to walk from."
+  (diff-review-test--more-files)
+  (delete-other-windows)
+  (diff-review-test--open repo)
+  (let* ((main (selected-window))
+         (sidebar (diff-review-test--sidebar main)))
+    (when (eq from 'file)
+      (diff-review--in-review (diff-review--open 0))
+      (diff-review--follow))
+    (list main sidebar (if (eq from 'sidebar) sidebar main))))
+
+(defun diff-review-test--path (review i)
+  "The path of REVIEW's file I."
+  (plist-get (with-current-buffer review (diff-review--file i)) :path))
+
+(ert-deftest diff-review-test-held-key-passes-over-files ()
+  "With keys pending, walking moves the lists only; the last key shows the file."
+  (dolist (from '(sidebar file))
+    (diff-review-test--with-repo
+      (pcase-let* ((`(,main ,sidebar ,start) (diff-review-test--walk-from repo from))
+                   (review (diff-review--in-review (current-buffer)))
+                   (shown (window-buffer main))
+                   (pending t))
+        (select-window start)
+        (cl-letf (((symbol-function 'input-pending-p) (lambda (&rest _) pending)))
+          (diff-review-next-file) (diff-review-next-file) (diff-review-next-file)
+          (diff-review-previous-file) (diff-review-next-file)
+          (should (eq (window-buffer main) shown))            ; nothing shown yet
+          (should (eq (selected-window) start))
+          (should (eql (buffer-local-value 'diff-review--index review)
+                       (if (eq from 'file) 3 2)))
+          (with-current-buffer (window-buffer sidebar)
+            (should (eql (get-text-property (window-point sidebar) 'diff-review-index)
+                         (buffer-local-value 'diff-review--index review))))
+          (setq pending nil)
+          (diff-review-next-file))                            ; the key the burst ends on
+        (diff-review--follow)
+        (let ((i (if (eq from 'file) 4 3)))
+          (should (equal (buffer-local-value 'diff-review--file-path (window-buffer main))
+                         (diff-review-test--path review i)))
+          (should (eq (selected-window) start))
+          (should (eq (diff-review-test--sidebar main) sidebar))
+          (with-current-buffer (window-buffer sidebar)
+            (should (eql (get-text-property (window-point sidebar) 'diff-review-index) i)))
+          (should-not (buffer-local-value 'diff-review--passed review))
+          (diff-review-overview)
+          (diff-review--catch-up main)
+          (with-current-buffer review
+            (should (eql (diff-review--index-at-point) i))))))))
+
+(ert-deftest diff-review-test-held-key-in-the-overview ()
+  "From the overview a key shows its file at once: the keys after go to the file."
+  (diff-review-test--with-repo
+    (diff-review-test--more-files)
+    (delete-other-windows)
+    (let ((review (diff-review-test--open repo))
+          (main (selected-window)))
+      (cl-letf (((symbol-function 'input-pending-p) (lambda (&rest _) t)))
+        (diff-review-next-file))
+      (should (equal (buffer-local-value 'diff-review--file-path (window-buffer main))
+                     (diff-review-test--path review 0)))
+      (should (eq (selected-window) main))
+      (should-not (buffer-local-value 'diff-review--passed review)))))
+
+(ert-deftest diff-review-test-walk-stopped-by-another-key ()
+  "A walk whose last key found other keys pending shows its file once they ran."
+  (dolist (from '(sidebar file))
+    (diff-review-test--with-repo
+      (pcase-let* ((`(,main ,sidebar ,start) (diff-review-test--walk-from repo from))
+                   (review (diff-review--in-review (current-buffer)))
+                   (shown (window-buffer main))
+                   (timer-idle-list nil))
+        (select-window start)
+        (cl-letf (((symbol-function 'input-pending-p) (lambda (&rest _) t)))
+          (diff-review-next-file) (diff-review-next-file))
+        (should (= (length timer-idle-list) 1))               ; one timer for the walk
+        (should (eq (timer--function (car timer-idle-list)) #'diff-review--stop-walks))
+        (should (memq #'diff-review--stop-walks (default-value 'post-command-hook)))
+        (cl-letf (((symbol-function 'input-pending-p) (lambda (&rest _) t)))
+          (diff-review--stop-walks))                          ; idle between unread keys
+        (should (eq (window-buffer main) shown))
+        (should (memq #'diff-review--stop-walks (default-value 'post-command-hook)))
+        (cl-letf (((symbol-function 'input-pending-p) (lambda (&rest _) nil)))
+          (run-hooks 'post-command-hook))                     ; the command the keys ran out on
+        (should-not (memq #'diff-review--stop-walks (default-value 'post-command-hook)))
+        (diff-review--follow)
+        (with-current-buffer (window-buffer main)
+          (should (equal diff-review--file-path
+                         (diff-review-test--path review (if (eq from 'file) 2 1))))
+          (should (= (line-number-at-pos) (plist-get (car diff-review--hunks) :line))))
+        (should (eq (selected-window) start))
+        (should-not (buffer-local-value 'diff-review--passed review))
+        (diff-review--stop-walks)                             ; a later firing does nothing
+        (should (eq (selected-window) start))))))
+
 ;;;; The sidebar is the review window's atomic partner
 
 (ert-deftest diff-review-test-sidebar-inside-the-cell ()
@@ -1286,8 +1429,7 @@ Only the first time when ONCE.  Returns the advice, to remove."
         (should (eq (gethash "resolved" c) t)))
       (should (string-match-p "resolved"
                               (overlay-get (diff-review-test--thread-overlay) 'after-string)))
-      (should (string-match-p "1 comment, 0 open"
-                              (with-current-buffer diff-review--review (buffer-string))))
+      (should (string-match-p "1 comment, 0 open" (diff-review-test--overview-text)))
       (diff-review-delete-comment)
       (should (null (diff-review--thread-overlays)))
       (should (equal (gethash "comments" (diff-review-test--review-json repo)) [])))))
