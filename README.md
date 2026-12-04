@@ -87,7 +87,10 @@ reviews alone.
 The files of a branch review are real files too. One that a worktree has
 checked out at that commit opens there; commits no worktree has are checked
 out read-only under `review/worktrees/<hash>` in the shared `.git`, a
-throwaway worktree the review removes when it ends.
+throwaway worktree the review removes when it ends. One with changes in it
+stays, and so does one whose lock Emacs can't judge: another host's, or one
+an older diff-review left. `git worktree remove --force --force <dir>`
+takes it once you are done with it.
 
 In the overview and the sidebar:
 

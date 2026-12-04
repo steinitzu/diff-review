@@ -2388,7 +2388,7 @@ one a running Emacs holds stays."
         (should (equal (plist-get (seq-find (lambda (w) (diff-review-test--same-file-p (plist-get w :path) old))
                                             (diff-review--worktrees repo))
                                   :locked)
-                       (format "diff-review %d" dead))))
+                       (format "diff-review %s %d" (diff-review--lock-owner) dead))))
       (with-current-buffer review               ; Emacs dies: no close runs
         (remove-hook 'kill-buffer-hook #'diff-review--close t)
         (kill-buffer))
@@ -2406,6 +2406,69 @@ one a running Emacs holds stays."
       (diff-review--open 1)
       (should (file-directory-p old))
       (should (file-directory-p new)))))
+
+;; A throwaway with changes, or one whose lock this Emacs cannot judge, is
+;; never force-removed when a review reaps the dead ones.
+(ert-deftest diff-review-test-reaping-keeps-what-it-cannot-judge ()
+  "Dead throwaways go only when clean and locked by this host and namespace."
+  (diff-review-test--with-repo
+    (diff-review-test--git "branch" "stale")
+    (diff-review-test--git "commit" "-q" "-am" "three")
+    (write-region "*.log\n" nil (expand-file-name ".git/info/exclude" repo) t)
+    (let* ((dead (diff-review-test--dead-pid))
+           (owner (diff-review--lock-owner))
+           (cases `((modified ,(format "diff-review %s %d" owner dead) "a.txt")
+                    (untracked ,(format "diff-review %s %d" owner dead) "new.txt")
+                    (ignored ,(format "diff-review %s %d" owner dead) "x.log")
+                    (clean ,(format "diff-review %s %d" owner dead) nil)
+                    (gone ,(format "diff-review %s %d" owner dead) gone)
+                    (unlocked nil nil)
+                    (other-host ,(format "diff-review elsewhere.example pid:[1] %d" dead) nil)
+                    (other-namespace ,(format "diff-review %s pid:[1] %d" (system-name) dead) nil)
+                    (old-format ,(format "diff-review %d" dead) nil)
+                    (unparseable "diff-review" nil)
+                    (live ,(diff-review--lock-reason) nil)))
+           (dirs (mapcar
+                  (lambda (case)
+                    (pcase-let ((`(,name ,reason ,file) case))
+                      (diff-review-test--git "commit" "-q" "--allow-empty" "-m" (symbol-name name))
+                      (let ((dir (expand-file-name
+                                  (concat ".git/review/worktrees/" (diff-review--git-at repo "rev-parse" "HEAD"))
+                                  repo)))
+                        (make-directory (file-name-directory dir) t)
+                        (diff-review-test--git "worktree" "add" "-q" "--detach" dir "HEAD")
+                        (when reason (diff-review-test--git "worktree" "lock" "--reason" reason dir))
+                        (pcase file
+                          ('gone (delete-directory dir t))
+                          ((pred stringp)
+                           (with-temp-file (expand-file-name file dir) (insert "my work\n"))))
+                        (cons name dir))))
+                  cases))
+           (messages nil))
+      (delete-other-windows)
+      (cl-letf (((symbol-function 'message)
+                 (lambda (fmt &rest args) (push (apply #'format-message fmt args) messages))))
+        (diff-review-test--open repo "stale.json" "HEAD~13" "stale")
+        (diff-review--open 0)
+        (dolist (gone '(ignored clean unlocked))
+          (should-not (file-directory-p (alist-get gone dirs))))
+        ;; A dead lock's record whose folder is gone goes too, so the
+        ;; commit's throwaway can be added again.
+        (should-not (seq-find (lambda (w) (diff-review-test--same-file-p
+                                           (plist-get w :path) (alist-get 'gone dirs)))
+                              (diff-review--worktrees repo)))
+        (dolist (kept '(modified untracked other-host other-namespace old-format unparseable live))
+          (should (file-directory-p (alist-get kept dirs))))
+        (should (equal (with-temp-buffer
+                         (insert-file-contents (expand-file-name "a.txt" (alist-get 'modified dirs)))
+                         (buffer-string))
+                       "my work\n"))
+        ;; The next reaping names a kept one no more.
+        (diff-review-test--open repo "again.json" "HEAD~13" "HEAD~11")
+        (diff-review--open 0)
+        (should (= (length (seq-filter (lambda (m) (string-match-p "kept: it has changes" m))
+                                       messages))
+                   2))))))
 
 ;;;; The verdict
 

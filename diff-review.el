@@ -1714,17 +1714,44 @@ review shows what git has."
   "Whether WORKTREE, a plist of `diff-review--worktrees', is a throwaway one."
   (string-prefix-p (diff-review--throwaway-dir) (plist-get worktree :path)))
 
+(defun diff-review--lock-owner ()
+  "Who may judge a throwaway's lock: this host and its pid namespace.
+A pid means a process only there; another host, or a sandbox in its own
+pid namespace with the same repository mounted, would see it as gone."
+  (format "%s %s" (system-name)
+          (or (ignore-errors (file-symlink-p "/proc/self/ns/pid")) "-")))
+
 (defun diff-review--lock-reason ()
-  "The lock a throwaway worktree of this Emacs carries: the package, its pid."
-  (format "diff-review %d" (emacs-pid)))
+  "The lock a throwaway worktree of this Emacs carries: its owner and pid."
+  (format "diff-review %s %d" (diff-review--lock-owner) (emacs-pid)))
 
 (defun diff-review--held-p (worktree)
-  "Whether a running Emacs holds WORKTREE: its lock names a live process.
-Reviews in another Emacs are not this one's to end; a killed one's are."
+  "Whether WORKTREE may be in use: its lock is a live process's, or not ours.
+Reviews in another Emacs are not this one's to end; a killed one's are,
+when its lock names `diff-review--lock-owner'.  A lock not of that form,
+another host's or an older diff-review's, is never judged dead."
   (let ((reason (plist-get worktree :locked)))
     (and reason
-         (string-match "\\`diff-review \\([0-9]+\\)\\'" reason)
-         (process-attributes (string-to-number (match-string 1 reason))))))
+         (or (not (string-match "\\`diff-review \\(.+\\) \\([0-9]+\\)\\'" reason))
+             (not (equal (match-string 1 reason) (diff-review--lock-owner)))
+             (process-attributes (string-to-number (match-string 2 reason)))))))
+
+(defvar diff-review--kept nil
+  "Throwaway worktrees named as kept, so each is named once.")
+
+(defun diff-review--keep-p (dir)
+  "Whether the throwaway worktree DIR has changes, and is to be kept.
+Changes are made past the read-only, on disk or unsaved in a buffer;
+ignored files are not changes.  A kept one is named, once."
+  (let ((keep (or (seq-some (lambda (b) (and (buffer-modified-p b) (buffer-file-name b)
+                                             (file-in-directory-p (buffer-file-name b) dir)))
+                            (buffer-list))
+                  (not (equal (ignore-errors (diff-review--git-at dir "status" "--porcelain"))
+                              "")))))
+    (when (and keep (not (member dir diff-review--kept)))
+      (push dir diff-review--kept)
+      (message "Review worktree %s kept: it has changes" (abbreviate-file-name dir)))
+    keep))
 
 (defun diff-review--remove-worktree-at (worktree)
   "Remove WORKTREE, a plist, locked or not, with its files.
@@ -1743,9 +1770,7 @@ for the user to take them from; it stays until this Emacs is gone."
   (let ((buffers (seq-filter (lambda (b) (and (buffer-file-name b)
                                               (file-in-directory-p (buffer-file-name b) dir)))
                              (buffer-list))))
-    (if (or (seq-some #'buffer-modified-p buffers)
-            (not (equal (ignore-errors (diff-review--git-at dir "status" "--porcelain")) "")))
-        (message "Review worktree %s kept: it has changes" (abbreviate-file-name dir))
+    (unless (diff-review--keep-p dir)
       (dolist (buffer buffers)
         (diff-review--leave buffer (lambda () (kill-buffer buffer))))
       (when-let* ((worktree (seq-find (lambda (w) (equal (plist-get w :path) dir))
@@ -1759,15 +1784,19 @@ for the user to take them from; it stays until this Emacs is gone."
 It is review/worktrees/<hash> under the common git directory, of that one
 commit and never moved: a moved tip gets a new one; a worktree lock names
 the Emacs that added it.  Ignored files, dependencies among them, are not
-in it.  Throwaways no running Emacs holds, a killed one's, go first, and
-git's record of a directory that is gone is pruned.  A worktree is one
-review's: when a live review, here or in another Emacs, holds the
-commit's, this one gets none.  The review buffer must be current."
+in it.  Throwaways no running Emacs holds, a killed one's, go first
+unless they have changes, and git's record of a directory that is gone
+is pruned.  A worktree is one review's: when a live review, here or in
+another Emacs, holds the commit's, this one gets none.  The review
+buffer must be current."
   (unless (and diff-review--worktree (file-directory-p diff-review--worktree))
     (let ((worktree (file-name-as-directory
                      (expand-file-name diff-review--tip (diff-review--throwaway-dir)))))
       (dolist (old (diff-review--worktrees diff-review--root))
-        (when (and (diff-review--throwaway-p old) (not (diff-review--held-p old)))
+        (when (and (diff-review--throwaway-p old) (not (diff-review--held-p old))
+                   ;; Gone, it holds nothing; locked, the prune leaves it.
+                   (or (not (file-directory-p (plist-get old :path)))
+                       (not (diff-review--keep-p (plist-get old :path)))))
           (diff-review--remove-worktree-at old)))
       (diff-review--git "worktree" "prune")
       (unless (file-directory-p worktree)
