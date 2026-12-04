@@ -238,6 +238,9 @@ Without a background of its own, it takes `diff-review-comment's.")
 
 ;; In a file buffer or the sidebar.
 (defvar-local diff-review--review nil "The review buffer this buffer belongs to.")
+(defvar-local diff-review--sidebar-drawn nil
+  "What the sidebar's tree was drawn from.
+So a render that changes nothing else only restyles.")
 (defvar-local diff-review--file-path nil "In a file buffer, the path of its file in the review.")
 (defvar-local diff-review--hunks nil
   "In a file buffer, its hunks: plists with :line, :count and :removed.")
@@ -1048,6 +1051,11 @@ then the thread is outdated, as a pull request page says."
   :doc "Keymap on a file's line in a list: a click shows the file."
   "<mouse-2>" #'diff-review-mouse-open)
 
+(defun diff-review--name-face (i)
+  "The face of file I's name in a list: bold when shown, shadow when viewed."
+  (cond ((eql i diff-review--index) 'bold)
+        ((diff-review--viewed-p (diff-review--file i)) 'shadow)))
+
 (defun diff-review--file-line (i indent)
   "The list line of file I, after INDENT."
   (let* ((file (diff-review--file i))
@@ -1058,8 +1066,8 @@ then the thread is outdated, as a pull request page says."
                                     'face (diff-review--status-face (plist-get file :status)))
                         " "
                         (propertize (file-name-nondirectory path)
-                                    'face (cond ((eql i diff-review--index) 'bold)
-                                                (viewed 'shadow)))
+                                    'face (diff-review--name-face i)
+                                    'diff-review-name t)
                         (diff-review--stats
                          (list file)
                          (concat (diff-review--comment-mark path)
@@ -1604,19 +1612,47 @@ as one atomic window.  The keys are those of `diff-review-mode';
     (concat (propertize (format " %s  " diff-review--head-name) 'face 'bold)
             (diff-review--summary))))
 
+(defun diff-review--restyle-name (i)
+  "Give file I's name on its list line the face it has now."
+  (when-let* ((line (and i (text-property-any (point-min) (point-max) 'diff-review-index i)))
+              (eol (save-excursion (goto-char line) (line-end-position)))
+              (start (text-property-any line eol 'diff-review-name t)))
+    (with-silent-modifications
+      (put-text-property start (next-single-property-change start 'diff-review-name nil eol)
+                         'face (diff-review--name-face i)))))
+
 (defun diff-review-sidebar--render ()
-  "Redraw the sidebar.  The sidebar buffer must be current."
+  "Redraw the sidebar.  The sidebar buffer must be current.
+When only the file shown changed, as in walking the files, the old and
+new lines are restyled in place: a tree redrawn on each step makes
+holding a key lag."
   (let ((inhibit-read-only t)
         (review (diff-review--review-buffer)))
-    (erase-buffer)
-    (when review
-      (let ((moved (not (eql diff-review--index (buffer-local-value 'diff-review--index review)))))
+    (if (not review)
+        (progn (erase-buffer) (setq diff-review--sidebar-drawn nil))
+      (let ((old diff-review--index)
+            (moved (not (eql diff-review--index (buffer-local-value 'diff-review--index review)))))
         ;; Local copies of the review's state, for the rendering it shares.
         (dolist (var '(diff-review--files diff-review--index diff-review--viewed
                        diff-review--comments))
           (set (make-local-variable var) (buffer-local-value var review)))
-        (magit-insert-section (diff-review-root)
-          (diff-review--insert-files))
+        ;; All the tree shows but the file shown; the marks and comments
+        ;; change in place, so this copies what is drawn of them.  The
+        ;; glyphs are the frame's.
+        (let ((drawn (list (display-graphic-p)
+                           diff-review--files
+                           (seq-map #'diff-review--viewed-p diff-review--files)
+                           (seq-map (lambda (c) (cons (gethash "path" c)
+                                                      (diff-review--resolved-p c)))
+                                    diff-review--comments))))
+          (if (equal drawn diff-review--sidebar-drawn)
+              (when moved
+                (diff-review--restyle-name old)
+                (diff-review--restyle-name diff-review--index))
+            (erase-buffer)
+            (magit-insert-section (diff-review-root)
+              (diff-review--insert-files))
+            (setq diff-review--sidebar-drawn drawn)))
         (diff-review--goto-current)
         (when (and moved diff-review--index)   ; show the new file, else keep the folds
           (magit-section-reveal (magit-current-section)))))))

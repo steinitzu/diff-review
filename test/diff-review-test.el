@@ -333,6 +333,55 @@ The repository has two commits and a dirty worktree touching two files."
       (should (eq (selected-window) main))
       (should (eq (buffer-local-value 'major-mode (window-buffer main)) 'diff-review-mode)))))
 
+(defun diff-review-test--name-face (i)
+  "The face of file I's name in the current list."
+  (save-excursion
+    (goto-char (text-property-any (point-min) (point-max) 'diff-review-index i))
+    (get-text-property (text-property-any (point) (line-end-position) 'diff-review-name t)
+                       'face)))
+
+(ert-deftest diff-review-test-walking-restyles-the-sidebar ()
+  "Walking restyles the sidebar's lines in place; a mark redraws its tree."
+  (diff-review-test--with-repo
+    (delete-other-windows)
+    (let* ((review (diff-review-test--open repo))
+           (sidebar (buffer-local-value 'diff-review--sidebar review))
+           (root (buffer-local-value 'magit-root-section sidebar)))
+      (diff-review-next-file)                        ; src/b.txt
+      (with-current-buffer sidebar
+        (should (eq magit-root-section root))
+        (should (eq (diff-review-test--name-face 0) 'bold))
+        (goto-char (point-min))
+        (magit-section-hide (magit-current-section)))   ; fold src/
+      (diff-review-next-file)                        ; a.txt
+      (with-current-buffer sidebar
+        (should (eq magit-root-section root))
+        (should (eq (diff-review-test--name-face 1) 'bold))
+        (should-not (diff-review-test--name-face 0))
+        (should (oref (car (oref root children)) hidden))  ; the fold stays
+        (should (eql (diff-review--index-at-point) 1)))
+      (diff-review-previous-file)                    ; back into src/
+      (with-current-buffer sidebar
+        (should (eq magit-root-section root))
+        (should-not (oref (car (oref root children)) hidden))   ; revealed
+        (should (eql (diff-review--index-at-point) 0)))
+      (with-current-buffer review (diff-review-toggle-viewed))
+      (with-current-buffer sidebar
+        (should-not (eq magit-root-section root))   ; the mark is drawn
+        (should (eq (diff-review-test--name-face 0) 'bold))
+        (should (string-match-p "src/" (buffer-string)))
+        (setq root magit-root-section))
+      (with-current-buffer review (diff-review--add-comment "a.txt" '(2 . 2) nil "one"))
+      (with-current-buffer sidebar
+        (should-not (eq magit-root-section root))   ; and the thread's
+        (should (string-match-p "[#◆]1" (buffer-string)))
+        (setq root magit-root-section))
+      (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t)))
+        (diff-review-next-file))                    ; on a graphic frame now
+      (with-current-buffer sidebar
+        (should-not (eq magit-root-section root))   ; its glyphs are redrawn
+        (should (string-match-p "◆1" (buffer-string)))))))
+
 (ert-deftest diff-review-test-toggle-from-the-sidebar ()
   (diff-review-test--with-repo
     (delete-other-windows)
