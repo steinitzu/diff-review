@@ -1168,6 +1168,59 @@ Redrawing after a write keeps each file's threads in that file."
     (should-not (string-prefix-p "\n" (overlay-get (car (diff-review--thread-overlays))
                                                    'after-string)))))
 
+(ert-deftest diff-review-test-blob-is-never-an-option ()
+  "A comment's blob that is no hash makes no git call: its thread is stale.
+One that git wrote still follows its lines."
+  (diff-review-test--with-repo
+    (let ((victim (make-temp-file "diff-review-victim" nil nil "(setq important t)\n"))
+          (old (string-trim (shell-command-to-string "git rev-parse HEAD:a.txt"))))
+      (unwind-protect
+          (progn
+            (diff-review-test--write
+             "review.json"
+             (concat "{\"format\": \"diff-review/1\", \"base\": \"main\", \"comments\": ["
+                     (format "{\"id\": \"x1\", \"path\": \"a.txt\", \"lines\": [1, 1], \"blob\": \"--output=%s\", \"author\": \"agent\", \"body\": \"evil\"}, " victim)
+                     (format "{\"id\": \"x2\", \"path\": \"a.txt\", \"lines\": [2, 2], \"blob\": \"%s\", \"author\": \"agent\", \"body\": \"on B\"}" old)
+                     "]}"))
+            (diff-review-test--at-a repo "0\na\nB\nc\nD\n")
+            (should (equal (with-temp-buffer (insert-file-contents victim) (buffer-string))
+                           "(setq important t)\n"))
+            (should (equal (diff-review-test--threads) '(("evil" 1 1 t) ("on B" 3 3 nil)))))
+        (delete-file victim)))))
+
+(ert-deftest diff-review-test-base-and-head-are-revisions ()
+  "A base or head that git could take for an option is refused on read."
+  (dolist (rev '("main" "HEAD~1" "feature/x" "v1.0" "0123abc^" "main~2^2"))
+    (should (diff-review--revision-p rev)))
+  (dolist (rev '("" "-x" "--output=f" "a..b" "a b" "a:b" "@" "x@{1}" ".x" "a/.b"
+                 "a.lock" "a/" "a//b" "a." "a~b" "a\nb" 7))
+    (should-not (diff-review--revision-p rev)))
+  (diff-review-test--with-repo
+    (let ((victim (make-temp-file "diff-review-victim" nil nil "keep\n")))
+      (unwind-protect
+          (dolist (key '("base" "head"))
+            (diff-review-test--write
+             "review.json"
+             (format "{\"format\": \"diff-review/1\", \"%s\": \"--output=%s\"}" key victim))
+            (with-temp-buffer
+              (insert-file-contents (expand-file-name "review.json" repo))
+              (should-error (diff-review--read) :type 'user-error))
+            ;; Visiting it reports the error: no scan, so no git call.
+            ;; Saving it then keeps the file's text: there is no state to write.
+            (with-current-buffer (diff-review-test--open repo)
+              (should-not diff-review--base)
+              (set-buffer-modified-p t)
+              (save-buffer)
+              (should (equal (with-temp-buffer
+                               (insert-file-contents (expand-file-name "review.json" repo))
+                               (buffer-string))
+                             (buffer-string)))
+              (should (string-search "--output=" (buffer-string)))
+              (kill-buffer))
+            (should (equal (with-temp-buffer (insert-file-contents victim) (buffer-string))
+                           "keep\n")))
+        (delete-file victim)))))
+
 (ert-deftest diff-review-test-thread-follows-its-lines ()
   "A thread written against an older blob maps its lines; one inside a change is outdated."
   (diff-review-test--with-repo

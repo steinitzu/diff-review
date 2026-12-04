@@ -255,6 +255,23 @@ Without a background of its own, it takes `diff-review-comment's.")
   "Run git with ARGS at the root and return its output without trailing newlines."
   (apply #'diff-review--git-at diff-review--root args))
 
+(defun diff-review--hash-p (string)
+  "Whether STRING is a full object hash, as git writes one."
+  (and (stringp string) (string-match-p "\\`[0-9a-f]\\{40,64\\}\\'" string)))
+
+(defun diff-review--revision-p (string)
+  "Whether STRING is a ref name, or a hash, with any ~N and ^N after it.
+The review file's base and head go to git: anything else, one that
+starts with a dash above all, could be read as an option."
+  (and (stringp string)
+       (string-match "\\`\\(.*?\\)\\(?:[~^][0-9]*\\)*\\'" string)
+       (let ((name (match-string 1 string)))
+         ;; The rules of git check-ref-format --allow-onelevel, and no leading dash.
+         (not (or (string-empty-p name)
+                  (string-match-p "\\`[-/]\\|/\\'\\|\\.\\'\\|//\\|\\.\\.\\|@{\\|\\`@\\'" name)
+                  (string-match-p "[[:cntrl:] ~^:?*[\\\\\x7f]" name)
+                  (string-match-p "\\(?:\\`\\|/\\)\\.\\|\\.lock\\(?:/\\|\\'\\)" name))))))
+
 (defun diff-review--git-maybe (&rest args)
   "Run git with ARGS in `default-directory': its output, or nil when it fails."
   (with-temp-buffer
@@ -375,6 +392,8 @@ the branch may have moved on since."
   (setq rev (or rev diff-review--tip))
   (cond
    ((null paths) nil)
+   ;; REV is a hash git gave, never an option; rev-parse would echo
+   ;; --end-of-options, and --revs-only drops a path it has not.
    (rev
     (split-string (apply #'diff-review--git "rev-parse"
                          (mapcar (lambda (p) (concat rev ":" p)) paths))
@@ -394,7 +413,7 @@ the branch may have moved on since."
                                    (diff-review--git "rev-parse" "--abbrev-ref" "HEAD"))
         diff-review--base
         (condition-case err
-            (diff-review--git "merge-base" diff-review--base-name
+            (diff-review--git "merge-base" "--end-of-options" diff-review--base-name
                               (or diff-review--head "HEAD"))
           (error (user-error "No merge base with base %S: set \"base\" in the review \
 file, or `diff-review-default-base' for new reviews (%s)"
@@ -438,7 +457,7 @@ throwaway worktree is of one commit, so a moved tip supersedes it: a new
 one is added when a file needs it, and this one goes once the rescan has
 given its windows the new files, see `diff-review--load'."
   (let ((tip (and diff-review--head
-                  (diff-review--git "rev-parse" "--verify"
+                  (diff-review--git "rev-parse" "--verify" "--end-of-options"
                                     (concat diff-review--head "^{commit}")))))
     (when (and diff-review--worktree (not (equal tip diff-review--tip)))
       (setq diff-review--superseded diff-review--worktree
@@ -486,6 +505,10 @@ As (PATH . HASH); a path git has not is left to the overview's list."
     (puthash "root" diff-review--root data)
     (puthash "base" (or (gethash "base" data) (diff-review--default-base diff-review--root))
              data)
+    (dolist (key '("base" "head"))
+      (let ((rev (gethash key data)))
+        (unless (or (null rev) (diff-review--revision-p rev))
+          (user-error "Not a review file: %s %S is not a revision" key rev))))
     (unless (hash-table-p (gethash "viewed" data))
       (puthash "viewed" (make-hash-table :test #'equal) data))
     (setq diff-review--data data
@@ -497,18 +520,20 @@ As (PATH . HASH); a path git has not is left to the overview's list."
 
 (defun diff-review--write ()
   "Write the buffer's state to its file, leaving the buffer unmodified.
-Returns t, as `write-contents-functions' expects."
-  (let ((file buffer-file-name)
-        ;; Parsed null and false are nil: written back as null, not as {}.
-        (json (json-serialize diff-review--data :null-object nil)))   ; here: no data in the temp buffer
-    (with-temp-buffer
-      (insert json)
-      (json-pretty-print-buffer)
-      (insert "\n")
-      (write-region (point-min) (point-max) file nil 'quiet)))
-  (set-visited-file-modtime)
-  (set-buffer-modified-p nil)
-  t)
+Returns t, as `write-contents-functions' expects.  A file that failed to
+read has no state: nil then, and the buffer's text is saved as it is."
+  (when diff-review--data
+    (let ((file buffer-file-name)
+          ;; Parsed null and false are nil: written back as null, not as {}.
+          (json (json-serialize diff-review--data :null-object nil)))   ; here: no data in the temp buffer
+      (with-temp-buffer
+        (insert json)
+        (json-pretty-print-buffer)
+        (insert "\n")
+        (write-region (point-min) (point-max) file nil 'quiet)))
+    (set-visited-file-modtime)
+    (set-buffer-modified-p nil)
+    t))
 
 ;;;; Viewed marks
 
@@ -658,10 +683,13 @@ The review buffer must be current."
 
 (defun diff-review--hunks-between (old new)
   "The hunks from blob OLD to blob NEW, (OLD-START OLD-COUNT NEW-COUNT) each.
-The symbol `error' for a blob git has not.  The review buffer must be current."
-  (let ((text (condition-case nil
-                  (diff-review--git "diff" "--no-ext-diff" "--no-color" "-U0" old new)
-                (error nil))))
+The symbol `error' for a blob git has not, or for one that is not a hash:
+OLD comes from the file.  The review buffer must be current."
+  (let ((text (and (diff-review--hash-p old) (diff-review--hash-p new)
+                   (condition-case nil
+                       (diff-review--git "diff" "--no-ext-diff" "--no-color" "-U0"
+                                         "--end-of-options" old new)
+                     (error nil)))))
     (if (null text)
         'error
       (with-temp-buffer
@@ -961,7 +989,7 @@ the next rescan."
       (with-current-buffer (window-buffer window)
         (when (and (derived-mode-p 'diff-review-mode) diff-review--head)
           (let* ((tip (ignore-errors
-                        (diff-review--git "rev-parse" "--verify"
+                        (diff-review--git "rev-parse" "--verify" "--end-of-options"
                                           (concat diff-review--head "^{commit}"))))
                  (moved (and tip (not (equal tip diff-review--tip)) tip)))
             (unless (equal moved diff-review--moved)
@@ -1391,7 +1419,7 @@ review buffer must be current."
       (setq buffer (generate-new-buffer name))
       (setf (alist-get name diff-review--blobs nil nil #'equal) buffer))
     (unless (equal (buffer-local-value 'diff-review--blob buffer) key)
-      (let ((contents (diff-review--git "show" (concat rev ":" path)))
+      (let ((contents (diff-review--git "show" "--end-of-options" (concat rev ":" path)))
             (root diff-review--root))
         (with-current-buffer buffer
           (let ((inhibit-read-only t))
