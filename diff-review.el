@@ -101,7 +101,9 @@
   "The base of a new review: a revision, or a function returning one.
 The function is called with `default-directory' at the repository's
 root.  A review file records the base it got, so changing this does
-not move an existing review."
+not move an existing review.  It must be a ref name or a hash, with
+any ~N and ^N after it: the file's base goes to git, so a reflog
+form such as @{upstream} is refused on read."
   :type '(choice (string :tag "Revision")
                  (function :tag "Function returning a revision")))
 
@@ -210,7 +212,7 @@ Without a background of its own, it takes `diff-review-comment's.")
 (defvar-local diff-review--viewed nil "Hash table of path to the blob hash it was viewed at.")
 (defvar-local diff-review--comments nil "Vector of the comments, hash tables as parsed.")
 (defvar-local diff-review--ignored nil
-  "Vector of the comments whose path is not one in the tree, written back as read.")
+  "Vector of the comments set aside on read, written back as read.")
 (defvar-local diff-review--sidebar nil "The sidebar buffer, once created.")
 (defvar-local diff-review--sidebar-enabled nil "Whether this review shows its sidebar.")
 (defvar-local diff-review--sidebar-width nil "The width of this review's sidebar, in columns.")
@@ -518,7 +520,8 @@ root with no host is a path on that host, as Git would write it."
   (when root
     (let* ((dir (if buffer-file-name (file-name-directory buffer-file-name) default-directory))
            (host (file-remote-p dir)))
-      (unless (stringp root) (user-error "Not a review file: its root is not a string"))
+      (unless (and (stringp root) (not (string-search "\0" root)))
+        (user-error "Not a review file: its root is not a file name"))
       (when (and host (file-name-absolute-p root) (not (file-remote-p root)))
         (setq root (concat host root)))
       ;; Names only, no handler, until the host is known: "a/../../ssh:x:/" is one.
@@ -533,13 +536,44 @@ root with no host is a path on that host, as Git would write it."
                   "true")
            root))))
 
+(defun diff-review--message-p (m)
+  "Whether M is an object whose author, at and body are strings where present."
+  (and (hash-table-p m)
+       (seq-every-p (lambda (key) (let ((v (gethash key m))) (or (null v) (stringp v))))
+                    '("author" "at" "body"))))
+
+(defun diff-review--comment-p (c)
+  "Whether C is a comment every command here can read.
+The file may be an agent's: one that is not is set aside."
+  (and (diff-review--message-p c)
+       (stringp (gethash "id" c))
+       (let ((path (gethash "path" c)))
+         (or (null path) (diff-review--path-p path)))
+       (let ((lines (gethash "lines" c)))
+         (or (null lines)
+             (and (vectorp lines) (= (length lines) 2)
+                  (fixnump (aref lines 0)) (fixnump (aref lines 1))
+                  (<= 1 (aref lines 0) (aref lines 1)))))
+       (memq (gethash "resolved" c) '(nil t))
+       (let ((replies (gethash "replies" c)))
+         (or (null replies)
+             (and (vectorp replies) (seq-every-p #'diff-review--message-p replies))))))
+
 (defun diff-review--read ()
-  "Parse the review file in the current buffer into the buffer's state."
+  "Parse the review file in the current buffer into the buffer's state.
+On an error there is none, so nothing stale is written over the file."
+  (setq diff-review--data nil)
   (let ((data (condition-case err
                   (json-parse-string (buffer-string) :null-object nil :false-object nil)
                 (error (user-error "Not a review file: %s" (error-message-string err))))))
+    (unless (hash-table-p data)
+      (user-error "Not a review file: not a JSON object"))
     (unless (equal (gethash "format" data) diff-review-format)
       (user-error "Not a review file: format is %S" (gethash "format" data)))
+    (unless (or (null (gethash "viewed" data)) (hash-table-p (gethash "viewed" data)))
+      (user-error "Not a review file: viewed is not an object"))
+    (unless (or (null (gethash "comments" data)) (vectorp (gethash "comments" data)))
+      (user-error "Not a review file: comments is not an array"))
     ;; A root that is gone, a removed worktree's, gives way to the main one.
     (setq diff-review--root
           (cond ((diff-review--file-root (gethash "root" data)))
@@ -561,14 +595,17 @@ root with no host is a path on that host, as Git would write it."
           diff-review--base-name (gethash "base" data)
           diff-review--head (gethash "head" data)
           diff-review--viewed (gethash "viewed" data)
-          diff-review--comments (let ((comments (gethash "comments" data)))
-                                  (if (vectorp comments) comments [])))
-    ;; One off the tree is never hashed, listed or opened, but kept in the file.
-    (let ((usable (lambda (c) (or (not (hash-table-p c))
-                                  (null (gethash "path" c))
-                                  (diff-review--path-p (gethash "path" c))))))
-      (setq diff-review--ignored (vconcat (seq-remove usable diff-review--comments))
-            diff-review--comments (vconcat (seq-filter usable diff-review--comments))))))
+          diff-review--comments (or (gethash "comments" data) []))
+    ;; One malformed, off the tree or with an id taken before is never read,
+    ;; hashed, listed or opened, but kept in the file: commands find a thread
+    ;; by its id, and deleting one would delete its namesake too.
+    (let ((ids (make-hash-table :test #'equal)) kept ignored)
+      (seq-doseq (c diff-review--comments)
+        (if (and (diff-review--comment-p c) (not (gethash (gethash "id" c) ids)))
+            (progn (puthash (gethash "id" c) t ids) (push c kept))
+          (push c ignored)))
+      (setq diff-review--ignored (vconcat (nreverse ignored))
+            diff-review--comments (vconcat (nreverse kept))))))
 
 (defun diff-review--write ()
   "Write the buffer's state to its file, leaving the buffer unmodified.
@@ -593,10 +630,17 @@ read has no state: nil then, and the buffer's text is saved as it is."
   "Non-nil when FILE was marked viewed at its current contents."
   (equal (gethash (plist-get file :path) diff-review--viewed) (plist-get file :hash)))
 
+(defun diff-review--take-theirs ()
+  "Reread the file when someone else wrote it since; refuse when it did not read.
+The review buffer must be current."
+  (unless (verify-visited-file-modtime)
+    (diff-review--revert))
+  (unless diff-review--data
+    (user-error "The review file did not read: fix it, then revert")))
+
 (defun diff-review--set-viewed (file flag)
   "Mark FILE viewed at its current contents when FLAG, else unmark it, and write."
-  (unless (verify-visited-file-modtime)   ; someone else wrote it: take theirs first
-    (diff-review--revert))
+  (diff-review--take-theirs)
   (if flag
       (puthash (plist-get file :path) (plist-get file :hash) diff-review--viewed)
     (remhash (plist-get file :path) diff-review--viewed))
@@ -656,8 +700,7 @@ read has no state: nil then, and the buffer's text is saved as it is."
   "Call FN to change the comments, then write and redraw.
 Someone else's write since the last read is taken first, so an agent
 appending beside Emacs loses nothing.  The review buffer must be current."
-  (unless (verify-visited-file-modtime)
-    (diff-review--revert))
+  (diff-review--take-theirs)
   (funcall fn)
   (puthash "comments" (vconcat diff-review--comments diff-review--ignored) diff-review--data)
   (diff-review--write)
@@ -685,13 +728,19 @@ Without PATH it is on the review as a whole.  The review buffer must be current.
 
 ;;;; The verdict
 
+(defun diff-review--verdict ()
+  "The file's verdict, or nil: none when the file did not read.
+The headers ask for it on every redisplay.  The review buffer must be current."
+  (let ((verdict (and diff-review--data (gethash "verdict" diff-review--data))))
+    (and (hash-table-p verdict) verdict)))
+
 (defun diff-review--turn ()
   "Whose turn the review is: `reviewer', `author' or `merge'.
 A verdict is on the commit it names, so a tip past it, or a verdict
 this does not know, leaves the turn the reviewer's.  The tip is the
 branch's, moved or not.  The review buffer must be current."
-  (let ((verdict (gethash "verdict" diff-review--data)))
-    (if (not (and (hash-table-p verdict)
+  (let ((verdict (diff-review--verdict)))
+    (if (not (and verdict
                   (equal (gethash "head" verdict) (or diff-review--moved diff-review--tip))))
         'reviewer
       (pcase (gethash "state" verdict)
@@ -702,8 +751,8 @@ branch's, moved or not.  The review buffer must be current."
 (defun diff-review--verdict-text ()
   "The verdict as the summaries show it, or an empty string.
 The review buffer must be current."
-  (let* ((verdict (gethash "verdict" diff-review--data))
-         (state (and (hash-table-p verdict) (gethash "state" verdict)))
+  (let* ((verdict (diff-review--verdict))
+         (state (and verdict (gethash "state" verdict)))
          (label (pcase state ("changes" "changes requested") ("approved" "approved"))))
     (cond ((null label) "")
           ((eq (diff-review--turn) 'reviewer)
@@ -715,12 +764,9 @@ The review buffer must be current."
 The review buffer must be current."
   (let ((tip (or diff-review--tip
                  (user-error "A verdict is on a commit: this review is of the worktree"))))
-    (unless (verify-visited-file-modtime) ; someone else wrote it: take theirs first
-      (diff-review--revert))
+    (diff-review--take-theirs)
     ;; The same table: keys this does not know stay, as everywhere in the file.
-    (let ((verdict (gethash "verdict" diff-review--data)))
-      (unless (hash-table-p verdict)
-        (setq verdict (make-hash-table :test #'equal)))
+    (let ((verdict (or (diff-review--verdict) (make-hash-table :test #'equal))))
       (puthash "state" state verdict)
       (puthash "head" tip verdict)
       (puthash "by" (diff-review--author) verdict)
@@ -992,17 +1038,25 @@ in a section of its own."
                                   (abbreviate-file-name buffer-file-name))
                           'face 'shadow)
               "\n")
+      (let ((n (length diff-review--ignored)))
+        (when (> n 0)
+          (insert (propertize (format "%d comment%s in the file set aside: %s\n\n"
+                                      n (if (= n 1) "" "s")
+                                      "malformed, off the tree or a repeated id")
+                              'face 'warning))))
       (diff-review--insert-files)
       (diff-review--insert-comments))
     (set-buffer-modified-p nil)
     (diff-review--goto-current)))
 
 (defun diff-review--render-all ()
-  "Redraw the overview and the sidebar.  The review buffer must be current."
-  (diff-review--render)
-  (when (buffer-live-p diff-review--sidebar)
-    (with-current-buffer diff-review--sidebar (diff-review-sidebar--render)))
-  (force-mode-line-update t))
+  "Redraw the overview and the sidebar.  The review buffer must be current.
+A file that did not read keeps its text in the buffer."
+  (when diff-review--data
+    (diff-review--render)
+    (when (buffer-live-p diff-review--sidebar)
+      (with-current-buffer diff-review--sidebar (diff-review-sidebar--render)))
+    (force-mode-line-update t)))
 
 (defun diff-review--file-buffers ()
   "The buffers showing this review's files.  The review buffer must be current."

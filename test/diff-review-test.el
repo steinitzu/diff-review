@@ -2059,5 +2059,142 @@ file, the overview, the sidebar's and the file's headers."
     (should-error (diff-review-approve) :type 'user-error)
     (should-not (diff-review-test--verdict (current-buffer)))))
 
+(defconst diff-review-test--malformed
+  '("1" "\"x\"" "[]" "null"
+    "{\"path\": \"a.txt\", \"lines\": [2, 2], \"body\": \"no id\"}"
+    "{\"id\": 7, \"path\": \"a.txt\", \"lines\": [2, 2], \"body\": \"b\"}"
+    "{\"id\": \"m\", \"path\": 7, \"lines\": [2, 2], \"body\": \"b\"}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [\"a\", 1], \"body\": \"b\"}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [1], \"body\": \"b\"}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [1, 2, 3], \"body\": \"b\"}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [0, 1], \"body\": \"b\"}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [-1, 1], \"body\": \"b\"}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [3, 2], \"body\": \"b\"}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [1.5, 2], \"body\": \"b\"}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [1, 99999999999999999999], \"body\": \"b\"}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": \"1-2\", \"body\": \"b\"}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [2, 2], \"body\": 7}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [2, 2], \"body\": \"b\", \"author\": []}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [2, 2], \"body\": \"b\", \"at\": {}}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [2, 2], \"body\": \"b\", \"replies\": \"x\"}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [2, 2], \"body\": \"b\", \"replies\": [1]}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [2, 2], \"body\": \"b\", \"replies\": [{\"body\": 7}]}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [2, 2], \"body\": \"b\", \"resolved\": \"yes\"}"
+    "{\"id\": \"m\", \"path\": \"a.txt\", \"lines\": [2, 2], \"body\": \"b\", \"resolved\": 1}")
+  "Comments, as JSON, that no command here can read.")
+
+(defun diff-review-test--comment-json (review)
+  "The comments in REVIEW's file on disk, each serialized again."
+  (with-temp-buffer
+    (insert-file-contents (buffer-file-name review))
+    (mapcar (lambda (c) (json-serialize c :null-object nil))
+            (gethash "comments" (json-parse-string (buffer-string) :null-object nil)))))
+
+(ert-deftest diff-review-test-malformed-comment-set-aside ()
+  "A malformed comment is set aside: the review loads, the good one draws,
+the overview counts it, and it is written back unchanged."
+  (dolist (bad diff-review-test--malformed)
+    (diff-review-test--with-repo
+      (diff-review-test--write
+       "review.json"
+       (concat "{\"format\": \"diff-review/1\", \"base\": \"main\", \"comments\": ["
+               bad ", {\"id\": \"g1\", \"path\": \"a.txt\", \"lines\": [2, 2], "
+               "\"author\": \"agent\", \"body\": \"good\", \"replies\": [{\"body\": \"r\"}]}]}"))
+      (let ((before (diff-review-test--comment-json (find-file-noselect "review.json"))))
+        (kill-buffer (find-file-noselect "review.json"))
+        (diff-review-test--at-a repo)
+        (should (equal (mapcar #'car (diff-review-test--threads)) '("good")))
+        (diff-review-toggle-threads)            ; every thread drawn in full, replies too
+        (with-current-buffer (diff-review--review-buffer)
+          (should (equal (mapcar (lambda (c) (gethash "id" c)) diff-review--comments) '("g1")))
+          (should (= (length diff-review--ignored) 1))
+          (should (string-search "1 comment in the file set aside" (buffer-string)))
+          (diff-review--add-comment nil nil nil "new")
+          (diff-review-toggle-viewed)
+          (let ((after (diff-review-test--comment-json (current-buffer))))
+            (should (member (car before) after))
+            (should (= (length after) 3))))))))
+
+(ert-deftest diff-review-test-repeated-id-set-aside ()
+  "A comment whose id an earlier one has is set aside: deleting the first
+leaves the second in the file."
+  (diff-review-test--with-repo
+    (diff-review-test--write
+     "review.json"
+     (concat "{\"format\": \"diff-review/1\", \"base\": \"main\", \"comments\": ["
+             "{\"id\": \"1\", \"path\": \"a.txt\", \"lines\": [2, 2], \"body\": \"first\"}, "
+             "{\"id\": \"1\", \"path\": \"a.txt\", \"lines\": [4, 4], \"body\": \"second\"}]}"))
+    (diff-review-test--at-a repo)
+    (should (equal (mapcar #'car (diff-review-test--threads)) '("first")))
+    (with-current-buffer (diff-review--review-buffer)
+      (should (string-search "1 comment in the file set aside" (buffer-string)))
+      (diff-review--modify-comments (lambda () (setq diff-review--comments [])))
+      (should (equal (diff-review-test--comment-json (current-buffer))
+                     (list (json-serialize
+                            (json-parse-string
+                             "{\"id\": \"1\", \"path\": \"a.txt\", \"lines\": [4, 4], \"body\": \"second\"}"))))))))
+
+(ert-deftest diff-review-test-malformed-comment-repro ()
+  "F8: a comment whose lines are not numbers no longer stops the review."
+  (diff-review-test--with-repo
+    (diff-review-test--write
+     "review.json"
+     (concat "{\"format\": \"diff-review/1\", \"base\": \"main\", \"comments\": [1, "
+             "{\"id\": \"x1\", \"path\": \"a.txt\", \"lines\": [\"a\", 1], \"author\": \"agent\", \"body\": \"hm\"}, "
+             "{\"id\": \"x2\", \"path\": \"a.txt\", \"lines\": [2, 2], \"author\": \"agent\", \"body\": \"ok\"}]}"))
+    (diff-review-test--at-a repo)
+    (should (equal (mapcar #'car (diff-review-test--threads)) '("ok")))
+    (with-current-buffer (diff-review--review-buffer)
+      (should (string-search "2 comments in the file set aside" (buffer-string))))))
+
+(ert-deftest diff-review-test-malformed-top-level ()
+  "A file that is not an object, or whose viewed, comments or root has the
+wrong shape, is not a review file."
+  (dolist (text '("[]" "1" "\"s\"" "null"
+                  "{\"format\": \"diff-review/1\", \"viewed\": []}"
+                  "{\"format\": \"diff-review/1\", \"viewed\": \"x\"}"
+                  "{\"format\": \"diff-review/1\", \"comments\": {}}"
+                  "{\"format\": \"diff-review/1\", \"comments\": 1}"
+                  "{\"format\": \"diff-review/1\", \"root\": \"/tmp/a\\u0000b\"}"))
+    (with-temp-buffer
+      (insert text)
+      (should (string-match-p "\\`Not a review file"
+                              (error-message-string
+                               (should-error (diff-review--read) :type 'user-error))))
+      (should-not diff-review--data))))
+
+(ert-deftest diff-review-test-failed-revert-writes-nothing ()
+  "A reread of a file an agent made invalid leaves nothing stale to write:
+approve, comment and the viewed mark refuse, the headers still draw, and
+the file is left as is.
+Once fixed, the next reread takes it again."
+  (diff-review-test--with-repo
+    (let ((wt (diff-review-test--worktree repo "wt" "-b" "feature")))
+      (diff-review-test--commit-in wt "a.txt" "a\nB\nc\n" "feature one")
+      (delete-other-windows)
+      (diff-review-branch "feature")
+      (let* ((review (current-buffer))
+             (file (buffer-file-name review))
+             (good (with-temp-buffer (insert-file-contents file) (buffer-string)))
+             (shown (progn (diff-review--follow)
+                           (prog1 (diff-review--open 0) (set-buffer review)))))
+        (dolist (bad (list (string-replace "\"base\": \"main\"" "\"base\": \"-x\"" good)
+                           "{\"format\": \"diff-review/1\", \"base\": "))
+          (should-not (equal bad good))
+          (with-temp-file file (insert bad))
+          (should-error (revert-buffer) :type 'user-error)
+          (should-not diff-review--data)
+          (should-error (diff-review-approve) :type 'user-error)
+          (should-error (diff-review--add-comment nil nil nil "new") :type 'user-error)
+          (should-error (diff-review--set-viewed (diff-review--file 0) t) :type 'user-error)
+          ;; The headers draw on every redisplay: they draw without a verdict.
+          (with-current-buffer shown (diff-review--file-header))
+          (with-current-buffer diff-review--sidebar (diff-review-sidebar--header))
+          (should (equal (with-temp-buffer (insert-file-contents file) (buffer-string)) bad)))
+        (with-temp-file file (insert good))
+        (revert-buffer)
+        (diff-review-approve)
+        (should (equal (alist-get 'state (diff-review-test--verdict review)) "approved"))))))
+
 (provide 'diff-review-test)
 ;;; diff-review-test.el ends here
