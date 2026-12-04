@@ -1284,6 +1284,17 @@ the next rescan."
 
 ;;;; Commands on a list, in the overview or the sidebar
 
+(defmacro diff-review--keeping-sidebar (&rest body)
+  "Run BODY; when it was run from the sidebar, the sidebar stays selected.
+So walking the files from the sidebar shows each one beside it, as in
+`dired-sidebar' or `treemacs' with a preview."
+  (declare (indent 0) (debug t))
+  (let ((sidebar (make-symbol "sidebar")))
+    `(let ((,sidebar (and (derived-mode-p 'diff-review-sidebar-mode) (selected-window))))
+       (prog1 (progn ,@body)
+         (when (window-live-p ,sidebar)
+           (select-window ,sidebar))))))
+
 (defun diff-review--index-at-point ()
   "The index of the file on this line, or nil."
   (get-text-property (line-beginning-position) 'diff-review-index))
@@ -1306,30 +1317,36 @@ A comment on the review as a whole is drawn here, so it folds too."
   (diff-review-open-at-point))
 
 (defun diff-review-next-file ()
-  "Show the next file."
+  "Show the next file.
+From the sidebar, the sidebar keeps the focus."
   (interactive)
-  (diff-review--in-review
-    (diff-review--open (if diff-review--index
-                           (min (1- (length diff-review--files)) (1+ diff-review--index))
-                         0))))
+  (diff-review--keeping-sidebar
+    (diff-review--in-review
+      (diff-review--open (if diff-review--index
+                             (min (1- (length diff-review--files)) (1+ diff-review--index))
+                           0)))))
 
 (defun diff-review-previous-file ()
-  "Show the previous file."
+  "Show the previous file.
+From the sidebar, the sidebar keeps the focus."
   (interactive)
-  (diff-review--in-review
-    (diff-review--open (if diff-review--index (max 0 (1- diff-review--index)) 0))))
+  (diff-review--keeping-sidebar
+    (diff-review--in-review
+      (diff-review--open (if diff-review--index (max 0 (1- diff-review--index)) 0)))))
 
 (defun diff-review-next-unviewed ()
-  "Show the next file that is not viewed, wrapping around."
+  "Show the next file that is not viewed, wrapping around.
+From the sidebar, the sidebar keeps the focus."
   (interactive)
-  (diff-review--in-review
-    (let* ((n (length diff-review--files))
-           (from (or diff-review--index -1))
-           (i (cl-loop for k from 1 to n
-                       for j = (mod (+ from k) n)
-                       unless (diff-review--viewed-p (diff-review--file j))
-                       return j)))
-      (if i (diff-review--open i) (message "Every file is viewed")))))
+  (diff-review--keeping-sidebar
+    (diff-review--in-review
+      (let* ((n (length diff-review--files))
+             (from (or diff-review--index -1))
+             (i (cl-loop for k from 1 to n
+                         for j = (mod (+ from k) n)
+                         unless (diff-review--viewed-p (diff-review--file j))
+                         return j)))
+        (if i (diff-review--open i) (message "Every file is viewed"))))))
 
 (defun diff-review-toggle-viewed ()
   "Toggle the viewed mark of the file at point, or of the file shown."

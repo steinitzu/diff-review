@@ -317,9 +317,18 @@ The repository has two commits and a dirty worktree touching two files."
       (select-window sidebar)
       (diff-review-next-file)
       (diff-review--follow)
-      (should (eq (selected-window) main))
+      (should (eq (selected-window) sidebar))        ; walking from the sidebar stays there
       (should (equal (buffer-name (window-buffer main)) "a.txt"))
       (should (eq (diff-review-test--sidebar main) sidebar))
+      (should (eql (diff-review--index-at-point)     ; its point follows the file shown
+                   (buffer-local-value 'diff-review--index (window-buffer sidebar))))
+      (diff-review-previous-file)
+      (diff-review--follow)
+      (should (eq (selected-window) sidebar))
+      (should (equal (buffer-name (window-buffer main)) "b.txt"))
+      (diff-review-open-at-point)                    ; RET still goes to the file
+      (diff-review--follow)
+      (should (eq (selected-window) main))
       (diff-review-overview)
       (should (eq (selected-window) main))
       (should (eq (buffer-local-value 'major-mode (window-buffer main)) 'diff-review-mode)))))
